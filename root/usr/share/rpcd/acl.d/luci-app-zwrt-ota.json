@@ -1,0 +1,37 @@
+{
+	"luci-app-zwrt-ota": {
+		"description": "Grant access to ZWRT Online Firmware Upgrade (OTA)",
+		"read": {
+			"ubus": {
+				"luci.zwrt_ota": [
+					"status",
+					"check",
+					"plugins",
+					"preflight",
+					"script_get",
+					"script_check"
+				]
+			},
+			"uci": [
+				"zwrt_ota"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt_ota": [
+					"download",
+					"upgrade",
+					"upgrade_tag",
+					"set_settings",
+					"set_source",
+					"save_keep",
+					"script_save",
+					"script_dryrun"
+				]
+			},
+			"uci": [
+				"zwrt_ota"
+			]
+		}
+	}
+}

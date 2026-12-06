@@ -1,0 +1,35 @@
+
+config main 'main'
+	# OTA 总开关（关闭后仍可手动执行 zwrt-ota，只是页面与定时不再操作）
+	option enabled '1'
+
+	# 固件发布仓库（GitHub owner/repo；留空则读取 /etc/zwrt-ota.env 默认值）
+	option repo ''
+
+	# 只认此前缀的 Release（留空则读取 /etc/zwrt-ota.env 或从当前构建标签自动推断）
+	option tag_prefix ''
+
+	# 可选：多机型同 Release 时的固件文件名匹配子串（如 airpi_ap3000m）
+	option asset_match ''
+
+	# 默认保留配置；zwrt-ota upgrade --wipe 可临时覆盖
+	option keep_config '1'
+
+	# 保留模式：custom（按插件勾选）/ full（原生整份系统配置）/ wipe（清空配置）
+	option keep_mode 'custom'
+
+	# 更新后首次开机自动执行自定义脚本（/etc/zwrt-ota-post.sh），默认关闭
+	option post_script_enable '0'
+
+	# 下载大文件时先走镜像前缀（元数据与 SHA-256 永远只信 api.github.com）
+	option use_mirror '1'
+
+	# 固件落盘目录（建议持久存储，勿放 /tmp）
+	option dir '/root/ota'
+
+	# 每天 04:15 静默自动检查更新
+	option auto_check '1'
+
+	# 镜像加速前缀，按顺序尝试，失败自动回落 GitHub 直连
+	list mirror 'https://gh-proxy.com/'
+	list mirror 'https://ghfast.top/'

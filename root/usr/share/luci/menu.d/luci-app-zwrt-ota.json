@@ -1,0 +1,13 @@
+{
+	"admin/system/zwrt-ota": {
+		"title": "ZWRT 在线升级",
+		"order": 90,
+		"action": {
+			"type": "view",
+			"path": "zwrt-ota/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-zwrt-ota" ]
+		}
+	}
+}

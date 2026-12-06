@@ -1,0 +1,7 @@
+/etc/config/zwrt_ota
+/etc/zwrt-ota-pending
+/etc/zwrt-ota-result
+/etc/zwrt-ota-backups
+/etc/zwrt-ota-post.sh
+/etc/zwrt-ota-post.pending
+/etc/zwrt-ota-post.log

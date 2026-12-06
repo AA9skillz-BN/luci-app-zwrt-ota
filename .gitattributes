@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.uc text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+Makefile text eol=lf
+*.png binary
+*.jpg binary
+*.webp binary

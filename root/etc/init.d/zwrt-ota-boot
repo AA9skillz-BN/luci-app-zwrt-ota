@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: MIT
+# zwrt-ota-boot —— 每次开机核对上一次 OTA 升级结果并按需执行更新后脚本
+
+START=99
+STOP=05
+
+start() {
+	[ -x /usr/sbin/zwrt-ota ] || return 0
+	/usr/sbin/zwrt-ota boot-hook >/dev/null 2>&1
+	return 0
+}
+
+stop() {
+	return 0
+}

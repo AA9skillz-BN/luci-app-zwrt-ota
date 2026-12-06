@@ -1,0 +1,67 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# 99-zwrt-ota —— 首次启动初始化 ZWRT OTA 服务、自动检查定时任务并平滑迁移旧版配置
+
+# 1. 平滑迁移旧版 ap3000m_ota 配置、挂起状态与更新后脚本（仅执行一次）
+if [ "$(uci -q get zwrt_ota.main.migrated 2>/dev/null)" != "1" ]; then
+	if [ -f /etc/config/ap3000m_ota ]; then
+		for key in enabled repo tag_prefix keep_config keep_mode keep_items_set post_script_enable use_mirror dir auto_check; do
+			val=$(uci -q get "ap3000m_ota.main.$key" 2>/dev/null || true)
+			[ -n "$val" ] || continue
+			if [ "$key" = "tag_prefix" ] && [ "$val" = "AP3000M-" ]; then
+				val="AP3000M-immortalwrt-master-"
+			fi
+			cur=$(uci -q get "zwrt_ota.main.$key" 2>/dev/null || true)
+			case "$key" in
+				repo|tag_prefix)
+					[ -z "$cur" ] && uci -q set "zwrt_ota.main.$key=$val"
+					;;
+				*)
+					uci -q set "zwrt_ota.main.$key=$val"
+					;;
+			esac
+		done
+		old_items=$(uci -q get ap3000m_ota.main.keep_item 2>/dev/null || true)
+		if [ -n "$old_items" ] && [ -z "$(uci -q get zwrt_ota.main.keep_item 2>/dev/null || true)" ]; then
+			for it in $old_items; do
+				uci -q add_list "zwrt_ota.main.keep_item=$it"
+			done
+		fi
+		uci -q set zwrt_ota.main.migrated='1'
+		uci -q commit zwrt_ota 2>/dev/null || true
+	fi
+
+	if [ -s /etc/ap3000m-ota-post.sh ] && [ ! -s /etc/zwrt-ota-post.sh ]; then
+		cp -p /etc/ap3000m-ota-post.sh /etc/zwrt-ota-post.sh 2>/dev/null || true
+		chmod 0700 /etc/zwrt-ota-post.sh 2>/dev/null || true
+	fi
+	if [ -s /etc/ap3000m-pending ] && [ ! -s /etc/zwrt-ota-pending ]; then
+		mv -f /etc/ap3000m-pending /etc/zwrt-ota-pending 2>/dev/null || true
+	fi
+	if [ -s /etc/ap3000m-result ] && [ ! -s /etc/zwrt-ota-result ]; then
+		cp -p /etc/ap3000m-result /etc/zwrt-ota-result 2>/dev/null || true
+	fi
+	if [ -s /etc/ap3000m-ota-post.pending ] && [ ! -s /etc/zwrt-ota-post.pending ]; then
+		mv -f /etc/ap3000m-ota-post.pending /etc/zwrt-ota-post.pending 2>/dev/null || true
+	fi
+fi
+
+# 2. 启用开机结果回写与更新后脚本服务
+if [ -x /etc/init.d/zwrt-ota-boot ]; then
+	/etc/init.d/zwrt-ota-boot enable 2>/dev/null || true
+fi
+
+# 3. 同步每日 04:15 静默检查定时项（清理旧版重复定时项）
+CRON=/etc/crontabs/root
+mkdir -p /etc/crontabs
+touch "$CRON"
+grep -v '/usr/sbin/zwrt-ota check --cache' "$CRON" 2>/dev/null \
+	| grep -v '/usr/sbin/ap3000m-ota check --cache' 2>/dev/null > "$CRON.tmp" || : > "$CRON.tmp"
+printf '15 4 * * * /usr/sbin/zwrt-ota check --cache >/dev/null 2>&1\n' >> "$CRON.tmp"
+mv -f "$CRON.tmp" "$CRON"
+
+/etc/init.d/cron enable 2>/dev/null || true
+/etc/init.d/cron restart 2>/dev/null || true
+logger -t zwrt-ota "已同步 ZWRT OTA 开机钩子与每日自动检查（04:15）"
+
+exit 0

@@ -1,0 +1,60 @@
+name: OTA Plugin CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UCODE_REV: aabdeb4f5060c91c5929bf6d7af745c6aabf5ec5
+
+jobs:
+  validate:
+    name: Validate Shell, JS, ucode RPC & OTA Engine Contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check JavaScript syntax
+        run: node --check htdocs/luci-static/resources/view/zwrt-ota/overview.js
+
+      - name: Check shell syntax
+        run: |
+          sh -n root/usr/sbin/zwrt-ota
+          sh -n root/etc/init.d/zwrt-ota-boot
+          sh -n root/etc/uci-defaults/99-zwrt-ota
+          sh -n root/lib/upgrade/zwrt-openclash-backup.sh
+
+      - name: Restore cached ucode interpreter
+        id: ucode-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ci-ucode
+          key: zwrt-ota-ucode-v1-ubuntu2404-${{ env.UCODE_REV }}
+
+      - name: Build ucode interpreter (on cache miss)
+        if: steps.ucode-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libjson-c-dev cmake
+          mkdir -p "$RUNNER_TEMP/ucode-src" /tmp/ci-ucode
+          curl -fsSL --retry 3 "https://github.com/ucode-lang/ucode/archive/${UCODE_REV}.tar.gz" |
+            tar -xz -C "$RUNNER_TEMP/ucode-src" --strip-components=1
+          cmake -S "$RUNNER_TEMP/ucode-src" -B "$RUNNER_TEMP/ucode-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_RPATH='$ORIGIN'
+          cmake --build "$RUNNER_TEMP/ucode-build" --target ucode -j"$(nproc)"
+          install -m 0755 "$RUNNER_TEMP/ucode-build/ucode" /tmp/ci-ucode/ucode
+          cp -a "$RUNNER_TEMP/ucode-build"/libucode.so* /tmp/ci-ucode/
+
+      - name: Run OTA regression suite
+        env:
+          UCODE_TEST_BIN: /tmp/ci-ucode/ucode
+          LD_LIBRARY_PATH: /tmp/ci-ucode
+        run: python3 -m unittest discover -s tests -v
