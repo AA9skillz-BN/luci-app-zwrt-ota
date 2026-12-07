@@ -60,6 +60,7 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("hot_check", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("set_source", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("hot_apply", entry["write"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("hot_apply_all", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("hot_rollback", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("zwrt_ota", entry["write"]["uci"])
 
@@ -740,11 +741,15 @@ assert(api.hot_list.call().ok == true);
 assert(api.hot_check.call({ args: { id: '', channel: 'release' } }).ok == true);
 assert(api.hot_check.call({ args: { id: 'bad;id', channel: 'release' } }).ok == false);
 assert(api.hot_check.call({ args: { id: '', channel: 'bad;ch' } }).ok == false);
-output = '{"ok":true,"id":"zwrt-dash","version":"v2.0.0"}';
-assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2.0.0', channel: 'release' } }).ok == true);
+output = '{"ok":true,"started":true,"id":"zwrt-dash"}';
+assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2.0.0', channel: 'release' } }).started == true);
 assert(api.hot_apply.call({ args: { id: 'zwrt-dash;id', ref: 'v2.0.0', channel: 'release' } }).ok == false);
 assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2;id', channel: 'release' } }).ok == false);
-assert(api.hot_rollback.call({ args: { id: 'zwrt-dash' } }).ok == true);
+output = '{"ok":true,"started":true,"total":2}';
+assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash,zwrt', channel: 'release' } }).started == true);
+assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash,bad;id', channel: 'release' } }).ok == false);
+output = '{"ok":true,"started":true,"id":"zwrt-dash"}';
+assert(api.hot_rollback.call({ args: { id: 'zwrt-dash' } }).started == true);
 assert(api.hot_rollback.call({ args: { id: 'bad' } }).ok == false);
 
 is_enabled = '0';
@@ -756,6 +761,7 @@ assert(api.set_source.call({ args: { repo: 'a/b', tag_prefix: '', asset_match: '
 assert(api.save_keep.call({ args: { mode: 'custom', items: ['fm350'] } }).error != null);
 assert(api.hot_check.call({ args: { id: '', channel: 'release' } }).ok == false);
 assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2.0.0', channel: 'release' } }).ok == false);
+assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash', channel: 'release' } }).ok == false);
 assert(api.hot_rollback.call({ args: { id: 'zwrt-dash' } }).ok == false);
 assert(length(calls) == count);
 

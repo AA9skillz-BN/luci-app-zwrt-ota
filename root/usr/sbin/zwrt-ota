@@ -42,6 +42,8 @@ LOCK=/var/lock/zwrt-ota.lock
 HOT_ROOT="${ZWRT_OTA_HOT_ROOT:-}"
 HOT_STATE_DIR="${HOT_ROOT}/etc/zwrt-ota-hotplug"
 HOT_CACHE_FILE="/tmp/zwrt-ota-hot-check.json"
+HOT_OP_FILE="/tmp/zwrt-ota-hot-op.json"
+HOT_FAST_MIRROR_FILE="/tmp/zwrt-ota-hot-mirror.fast"
 HOT_MAX_TAR_BYTES=8388608
 RUNTIME_ABI_FILE=/usr/share/zwrt-ota/runtime-abi
 OTA_SCRIPT=/usr/sbin/zwrt-ota
@@ -1409,8 +1411,9 @@ hot_detect_pkg_version() {
 	fi
 
 	# 2) apk database (ImmortalWrt 25.12+)
-	local apkdb="${HOT_ROOT}/lib/apk/db/installed"
-	if [ -r "$apkdb" ]; then
+	local apkdb
+	for apkdb in "${HOT_ROOT}/lib/apk/db/installed" "${HOT_ROOT}/usr/lib/apk/db/installed"; do
+		[ -r "$apkdb" ] || continue
 		local av
 		av=$(awk -v p="$pkg" '
 			$0 == "P:" p { hit=1; next }
@@ -1421,7 +1424,7 @@ hot_detect_pkg_version() {
 			printf 'v%s' "$(hot_norm_ver "$av")"
 			return 0
 		fi
-	fi
+	done
 
 	# 3) Fallback: inspect installed ucode version markers when opkg/apk metadata absent
 	case "$id" in
@@ -1440,7 +1443,7 @@ hot_fetch_remote_meta() {
 
 	if [ "$channel" = "main" ]; then
 		url="https://api.github.com/repos/$repo/commits/main"
-		resp=$(curl -fsSL --connect-timeout 8 --max-time 20 \
+		resp=$(curl -fsSL --connect-timeout 4 --max-time 12 \
 			-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.1' "$url" 2>/dev/null) || return 1
 		sha=$(printf '%s' "$resp" | jq -r '.sha // empty' 2>/dev/null)
 		[ -n "$sha" ] || return 1
@@ -1455,7 +1458,7 @@ hot_fetch_remote_meta() {
 	fi
 
 	url="https://api.github.com/repos/$repo/releases/latest"
-	resp=$(curl -fsSL --connect-timeout 8 --max-time 20 \
+	resp=$(curl -fsSL --connect-timeout 4 --max-time 12 \
 		-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.1' "$url" 2>/dev/null)
 	if [ -n "$resp" ]; then
 		tag=$(printf '%s' "$resp" | jq -r 'select(.draft != true) | .tag_name // empty' 2>/dev/null)
@@ -1473,37 +1476,67 @@ hot_fetch_remote_meta() {
 	hot_fetch_remote_meta "$repo" main
 }
 
+hot_try_download_url() {
+	local url="$1" dest="$2"
+	rm -f "$dest"
+	curl -fL --connect-timeout 4 --speed-time 10 --speed-limit 1024 --max-time 30 \
+		--max-filesize "$HOT_MAX_TAR_BYTES" -o "$dest" "$url" >/dev/null 2>&1 && [ -s "$dest" ]
+}
+
 hot_download_archive() {
 	local repo="$1" ref="$2" dest="$3"
-	local raw_url ok=0 m url
+	local raw_url ok=0 m url cached=""
 	if [ "$ref" = "main" ]; then
 		raw_url="https://github.com/$repo/archive/refs/heads/main.tar.gz"
 	else
 		raw_url="https://github.com/$repo/archive/refs/tags/$ref.tar.gz"
 	fi
 
+	# 1) Try last known fast source first (avoids repeating dead mirror timeouts)
+	if [ -s "$HOT_FAST_MIRROR_FILE" ]; then
+		cached=$(tr -d '\r\n' < "$HOT_FAST_MIRROR_FILE" 2>/dev/null || true)
+		if [ "$cached" = "direct" ]; then
+			if hot_try_download_url "$raw_url" "$dest"; then
+				return 0
+			fi
+		elif [ -n "$cached" ] && [ "$(use_mirror)" = "1" ]; then
+			case "$cached" in
+				*/) url="${cached}${raw_url}" ;;
+				*)  url="${cached}/${raw_url}" ;;
+			esac
+			if hot_try_download_url "$url" "$dest"; then
+				return 0
+			fi
+		fi
+		rm -f "$HOT_FAST_MIRROR_FILE"
+	fi
+
+	# 2) Try configured mirrors with fast-fail connect timeout
 	local mfile="/tmp/.zwrt-ota-hot-mirrors.$$"
 	mirror_list > "$mfile" 2>/dev/null || : > "$mfile"
 	if [ -s "$mfile" ]; then
 		while read -r m; do
 			[ -n "$m" ] || continue
+			[ "$m" = "$cached" ] && continue
 			case "$m" in
 				*/) url="${m}${raw_url}" ;;
 				*)  url="${m}/${raw_url}" ;;
 			esac
-			if curl -fL --connect-timeout 8 --max-time 45 --max-filesize "$HOT_MAX_TAR_BYTES" \
-				-o "$dest" "$url" >/dev/null 2>&1; then
+			if hot_try_download_url "$url" "$dest"; then
+				printf '%s\n' "$m" > "$HOT_FAST_MIRROR_FILE" 2>/dev/null || true
 				ok=1
 				break
 			fi
-			rm -f "$dest"
 		done < "$mfile"
 	fi
 	rm -f "$mfile"
 
+	# 3) Fallback to direct GitHub
 	if [ "$ok" = "0" ]; then
-		if ! curl -fL --connect-timeout 8 --max-time 45 --max-filesize "$HOT_MAX_TAR_BYTES" \
-			-o "$dest" "$raw_url" >/dev/null 2>&1; then
+		if hot_try_download_url "$raw_url" "$dest"; then
+			printf 'direct\n' > "$HOT_FAST_MIRROR_FILE" 2>/dev/null || true
+			ok=1
+		else
 			rm -f "$dest"
 			return 1
 		fi
@@ -1536,18 +1569,46 @@ hot_is_protected_config() {
 }
 
 hot_reload_runtime() {
-	local svc="$1"
+	local svc="$1" delay="${2:-2}"
 	rm -f "${HOT_ROOT}/tmp/luci-indexcache" "${HOT_ROOT}/tmp/luci-indexcache."* 2>/dev/null || true
 	rm -rf "${HOT_ROOT}/tmp/luci-modulecache" 2>/dev/null || true
 	# Only reload host init services when operating on real root filesystem
 	[ -z "$HOT_ROOT" ] || return 0
 	if [ "$svc" = "zwrt-fancontrol" ] && [ -x /etc/init.d/zwrt-fancontrol ]; then
-		(sleep 1; /etc/init.d/zwrt-fancontrol restart >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
+		(sleep "$delay"; /etc/init.d/zwrt-fancontrol restart >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
 	fi
 	if [ -x /etc/init.d/rpcd ]; then
-		# Defer rpcd reload by 1s so active LuCI HTTP RPC reply returns cleanly first
-		(sleep 1; /etc/init.d/rpcd reload >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
+		# Defer rpcd reload so browser poll receives completed status cleanly first
+		(sleep "$delay"; /etc/init.d/rpcd reload >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
 	fi
+}
+
+hot_read_operation() {
+	[ -s "$HOT_OP_FILE" ] || { printf 'null'; return 0; }
+	local op st
+	op=$(cat "$HOT_OP_FILE" 2>/dev/null || printf 'null')
+	st=$(printf '%s' "$op" | jq -r '.state // ""' 2>/dev/null || true)
+	if [ "$st" = "running" ] && command -v flock >/dev/null 2>&1 && [ -f "$LOCK" ]; then
+		if (flock -n 9) 9>"$LOCK" 2>/dev/null; then
+			op=$(printf '%s' "$op" | jq -c '.state = "failed" | .message = "后台热更新任务异常中断"' 2>/dev/null || printf 'null')
+			printf '%s\n' "$op" > "$HOT_OP_FILE.tmp" && mv -f "$HOT_OP_FILE.tmp" "$HOT_OP_FILE" 2>/dev/null || true
+		fi
+	fi
+	printf '%s' "$op"
+}
+
+hot_write_operation() {
+	local action="$1" state="$2" cur_id="$3" cur_name="$4" done_cnt="$5" total_cnt="$6" msg="$7" need_reload="$8" results_json="${9:-[]}"
+	jq -cn \
+		--arg action "$action" --arg state "$state" \
+		--arg current_id "$cur_id" --arg current_name "$cur_name" \
+		--argjson done "$done_cnt" --argjson total "$total_cnt" \
+		--arg message "$msg" --argjson need_reload "$need_reload" \
+		--argjson results "$results_json" \
+		--argjson updated_at "$(date +%s)" \
+		'{action:$action,state:$state,current_id:$current_id,current_name:$current_name,
+		  done:$done,total:$total,message:$message,need_reload:$need_reload,
+		  results:$results,updated_at:$updated_at}' > "$HOT_OP_FILE.tmp" && mv -f "$HOT_OP_FILE.tmp" "$HOT_OP_FILE"
 }
 
 hot_build_item_json() {
@@ -1632,14 +1693,15 @@ cmd_hot_list() {
 		hot_build_item_json "$id" "$pkg" "$name" "$repo" "$probe" "$desc" "$cache_json" >> "$tmp_rows"
 	done
 
-	local items_json upd_cnt
+	local items_json upd_cnt op_json
 	items_json=$(jq -s '.' "$tmp_rows" 2>/dev/null || printf '[]')
 	rm -f "$tmp_rows"
 	upd_cnt=$(printf '%s' "$items_json" | jq '[.[] | select(.installed == true and .has_update == true)] | length' 2>/dev/null || printf '0')
+	op_json=$(hot_read_operation)
 
 	jq -n --argjson ok true --argjson checked_at "$checked_at" --arg channel "$channel" \
-		--argjson updates_count "$upd_cnt" --argjson plugins "$items_json" \
-		'{ok:$ok,checked_at:$checked_at,channel:$channel,updates_count:$updates_count,plugins:$plugins}'
+		--argjson updates_count "$upd_cnt" --argjson plugins "$items_json" --argjson operation "${op_json:-null}" \
+		'{ok:$ok,checked_at:$checked_at,channel:$channel,updates_count:$updates_count,plugins:$plugins,operation:$operation}'
 }
 
 cmd_hot_check() {
@@ -1750,11 +1812,14 @@ hot_acquire_lock() {
 }
 
 cmd_hot_apply() (
-	local id="" want_ref="" channel="release"
+	local id="" want_ref="" channel="release" no_reload=0 locked=0 bg=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			--ref) shift; want_ref="${1:-}" ;;
 			--channel) shift; channel="${1:-release}" ;;
+			--no-reload) no_reload=1 ;;
+			--locked) locked=1 ;;
+			--background) bg=1 ;;
 			-*) ;;
 			*) [ -n "$id" ] || id="$1" ;;
 		esac
@@ -1779,7 +1844,32 @@ cmd_hot_apply() (
 	probe=$(printf '%s' "$meta" | cut -d'|' -f6)
 	svc=$(printf '%s' "$meta" | cut -d'|' -f7)
 
-	hot_acquire_lock || exit 1
+	if [ "$locked" = "0" ]; then
+		hot_acquire_lock || exit 1
+	fi
+
+	if [ "$bg" = "1" ]; then
+		hot_write_operation "apply" "running" "$id" "$name" 0 1 "正在下载、校验并热更新 ${name}…" false '[]' "$$"
+		(
+			trap '' HUP
+			local out rc need_rel=false ok_flag msg
+			hot_write_operation "apply" "running" "$id" "$name" 0 1 "正在下载、校验并热更新 ${name}…" false '[]' "$$"
+			out=$(cmd_hot_apply "$id" --locked --no-reload --channel "$channel" ${want_ref:+--ref "$want_ref"} 2>/dev/null)
+			rc=$?
+			ok_flag=$(printf '%s' "$out" | jq -r '.ok // false' 2>/dev/null || printf 'false')
+			if [ "$rc" -eq 0 ] && [ "$ok_flag" = "true" ]; then
+				[ "$id" = "zwrt" ] || [ "$id" = "zwrt-ota" ] && need_rel=true
+				msg=$(printf '%s' "$out" | jq -r '.message // "热更新完成"' 2>/dev/null)
+				hot_write_operation "apply" "completed" "$id" "$name" 1 1 "$msg" "$need_rel" "$(printf '%s' "$out" | jq -c '[.]' 2>/dev/null || printf '[]')" 0
+				hot_reload_runtime "$svc" 2
+			else
+				msg=$(printf '%s' "$out" | jq -r '.error // "热更新执行失败"' 2>/dev/null)
+				hot_write_operation "apply" "failed" "$id" "$name" 0 1 "${name} 热更新失败：${msg}" false "$(printf '%s' "$out" | jq -c '[.]' 2>/dev/null || printf '[]')" 0
+			fi
+		) </dev/null >/dev/null 2>&1 &
+		jq -n --argjson ok true --argjson started true --arg id "$id" '{ok:$ok,started:$started,id:$id}'
+		exit 0
+	fi
 
 	local ref="$want_ref" target_ver="$want_ref"
 	if [ -z "$ref" ]; then
@@ -1991,7 +2081,9 @@ cmd_hot_apply() (
 		'{id:$id,pkg:$pkg,version:$version,ref:$ref,backup_version:$backup_version,files:$files,updated_at:$updated_at}' \
 		> "${HOT_STATE_DIR}/${id}.json.tmp" && mv -f "${HOT_STATE_DIR}/${id}.json.tmp" "${HOT_STATE_DIR}/${id}.json"
 
-	hot_reload_runtime "$svc"
+	if [ "$no_reload" = "0" ]; then
+		hot_reload_runtime "$svc" 2
+	fi
 
 	jq -n --argjson ok true --arg id "$id" --arg pkg "$pkg" --arg name "$name" \
 		--arg version "$target_ver" --arg ref "$ref" --arg prev_version "$prev_ver" \
@@ -2001,8 +2093,99 @@ cmd_hot_apply() (
 		  files_updated:$files_updated,has_backup:$has_backup,reloaded:true,message:$message}'
 )
 
+cmd_hot_apply_all() (
+	local ids_csv="" channel="release" bg=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--ids) shift; ids_csv="${1:-}" ;;
+			--channel) shift; channel="${1:-release}" ;;
+			--background) bg=1 ;;
+		esac
+		shift
+	done
+	case "$channel" in release|main) ;; *) channel="release" ;; esac
+
+	local id_list=""
+	if [ -n "$ids_csv" ]; then
+		local tok
+		for tok in $(printf '%s' "$ids_csv" | tr ',' ' '); do
+			hot_valid_id "$tok" || { jq -n '{ok:false,error:"包含非法插件标识"}'; exit 1; }
+			id_list="${id_list:+$id_list }$tok"
+		done
+	else
+		id_list=$(cmd_hot_list | jq -r '.plugins[] | select(.installed == true and .has_update == true) | .id' 2>/dev/null | tr '\n' ' ')
+	fi
+
+	local total=0 id
+	for id in $id_list; do total=$((total + 1)); done
+	if [ "$total" -eq 0 ]; then
+		jq -n '{ok:false,error:"当前没有需要热更新的插件"}'
+		exit 1
+	fi
+
+	hot_acquire_lock || exit 1
+
+	run_batch() {
+		local done_cnt=0 ok_cnt=0 fail_names="" results='[]' need_rel=false need_fan=0
+		local cur meta cname out rc ok_flag err_txt
+		for cur in $id_list; do
+			meta=$(hot_plugin_meta "$cur")
+			cname=$(printf '%s' "$meta" | cut -d'|' -f3)
+			hot_write_operation "apply_all" "running" "$cur" "$cname" "$done_cnt" "$total" \
+				"正在热更新 ($((done_cnt + 1))/${total})：${cname}…" "$need_rel" "$results" "$$"
+			local want_ref=""
+			[ "$channel" = "main" ] && want_ref="main"
+			out=$(cmd_hot_apply "$cur" --locked --no-reload --channel "$channel" ${want_ref:+--ref "$want_ref"} 2>/dev/null)
+			rc=$?
+			ok_flag=$(printf '%s' "$out" | jq -r '.ok // false' 2>/dev/null || printf 'false')
+			if [ "$rc" -eq 0 ] && [ "$ok_flag" = "true" ]; then
+				ok_cnt=$((ok_cnt + 1))
+				[ "$cur" = "zwrt" ] || [ "$cur" = "zwrt-ota" ] && need_rel=true
+				[ "$cur" = "zwrt-fancontrol" ] && need_fan=1
+				results=$(printf '%s' "$results" | jq -c --argjson item "$out" '. + [$item]' 2>/dev/null || printf '%s' "$results")
+			else
+				err_txt=$(printf '%s' "$out" | jq -r '.error // "未知错误"' 2>/dev/null || printf '未知错误')
+				fail_names="${fail_names:+${fail_names}、}${cname}(${err_txt})"
+				results=$(printf '%s' "$results" | jq -c --arg id "$cur" --arg name "$cname" --arg err "$err_txt" '. + [{ok:false,id:$id,name:$name,error:$err}]' 2>/dev/null || printf '%s' "$results")
+			fi
+			done_cnt=$((done_cnt + 1))
+		done
+
+		if [ -n "$fail_names" ]; then
+			hot_write_operation "apply_all" "$( [ "$ok_cnt" -gt 0 ] && echo completed || echo failed )" "" "" "$done_cnt" "$total" \
+				"批量热更新完成：成功 ${ok_cnt}/${total} 个；失败：${fail_names}" "$need_rel" "$results" 0
+		else
+			hot_write_operation "apply_all" "completed" "" "" "$done_cnt" "$total" \
+				"全部 ${ok_cnt} 个 ZWRT 插件热更新成功（免重启生效）" "$need_rel" "$results" 0
+		fi
+
+		if [ "$ok_cnt" -gt 0 ]; then
+			hot_reload_runtime "$( [ "$need_fan" = "1" ] && echo zwrt-fancontrol || echo rpcd )" 2
+		fi
+	}
+
+	if [ "$bg" = "1" ]; then
+		hot_write_operation "apply_all" "running" "" "" 0 "$total" "正在启动批量热更新（共 ${total} 个插件）…" false '[]' "$$"
+		( trap '' HUP; run_batch ) </dev/null >/dev/null 2>&1 &
+		jq -n --argjson ok true --argjson started true --argjson total "$total" '{ok:$ok,started:$started,total:$total}'
+		exit 0
+	fi
+
+	run_batch
+	hot_read_operation
+)
+
 cmd_hot_rollback() (
-	local id="${1:-}"
+	local id="" bg=0 locked=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--background) bg=1 ;;
+			--locked) locked=1 ;;
+			-*) ;;
+			*) [ -n "$id" ] || id="$1" ;;
+		esac
+		shift
+	done
 	if ! hot_valid_id "$id"; then
 		jq -n '{ok:false,error:"非法或不支持的插件标识"}'
 		exit 1
@@ -2013,7 +2196,26 @@ cmd_hot_rollback() (
 	name=$(printf '%s' "$meta" | cut -d'|' -f3)
 	svc=$(printf '%s' "$meta" | cut -d'|' -f7)
 
-	hot_acquire_lock || exit 1
+	if [ "$locked" = "0" ]; then
+		hot_acquire_lock || exit 1
+	fi
+
+	if [ "$bg" = "1" ]; then
+		hot_write_operation "rollback" "running" "$id" "$name" 0 1 "正在回滚 ${name}…" false '[]' "$$"
+		(
+			trap '' HUP
+			local restored need_rel=false
+			hot_write_operation "rollback" "running" "$id" "$name" 0 1 "正在回滚 ${name}…" false '[]' "$$"
+			if restored=$(hot_rollback_internal "$id" "$svc"); then
+				[ "$id" = "zwrt" ] || [ "$id" = "zwrt-ota" ] && need_rel=true
+				hot_write_operation "rollback" "completed" "$id" "$name" 1 1 "${name} 已回滚至 ${restored:-固件原版}（免重启生效）" "$need_rel" '[]' 0
+			else
+				hot_write_operation "rollback" "failed" "$id" "$name" 0 1 "${name} 没有可用的热更新旧版备份" false '[]' 0
+			fi
+		) </dev/null >/dev/null 2>&1 &
+		jq -n --argjson ok true --argjson started true --arg id "$id" '{ok:$ok,started:$started,id:$id}'
+		exit 0
+	fi
 
 	local restored
 	if ! restored=$(hot_rollback_internal "$id" "$svc"); then
@@ -2088,6 +2290,7 @@ main() {
 		hot-list)      cmd_hot_list ;;
 		hot-check)     cmd_hot_check "$@" ;;
 		hot-apply)     cmd_hot_apply "$@" ;;
+		hot-apply-all) cmd_hot_apply_all "$@" ;;
 		hot-rollback)  cmd_hot_rollback "$@" ;;
 		script-check)  cmd_script_check "$@" ;;
 		script-dryrun) cmd_script_dryrun "$@" ;;

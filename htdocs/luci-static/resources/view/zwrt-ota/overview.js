@@ -21,6 +21,7 @@ var callScriptDryrun = rpc.declare({ object: 'luci.zwrt_ota', method: 'script_dr
 var callHotList = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_list', expect: {} });
 var callHotCheck = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_check', params: [ 'id', 'channel' ], expect: {} });
 var callHotApply = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_apply', params: [ 'id', 'ref', 'channel' ], expect: {} });
+var callHotApplyAll = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_apply_all', params: [ 'ids', 'channel' ], expect: {} });
 var callHotRollback = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_rollback', params: [ 'id' ], expect: {} });
 
 var SCRIPT_TEMPLATES = {
@@ -982,9 +983,12 @@ function updateHeroBanner(hero, st, latest, flags, pct, prefix) {
 function buildHotUpdateSection(initialHot) {
 	var data = (initialHot && Array.isArray(initialHot.plugins))
 		? initialHot
-		: { ok: true, checked_at: 0, channel: 'release', updates_count: 0, plugins: [] };
+		: { ok: true, checked_at: 0, channel: 'release', updates_count: 0, plugins: [], operation: null };
 	var channel = data.channel === 'main' ? 'main' : 'release';
 	var busyId = '';
+	var opRunning = !!(data.operation && data.operation.state === 'running');
+	var lastOpAt = (data.operation && data.operation.updated_at) || 0;
+	var pollTimer = null;
 	var checking = false;
 	var pageDisabled = false;
 
@@ -996,7 +1000,7 @@ function buildHotUpdateSection(initialHot) {
 	var banner = E('div', { 'class': 'ota-banner', 'style': 'display:none;margin-bottom:12px' }, '');
 	var grid = E('div', { 'class': 'ota-hot-grid' }, '');
 	var footNote = E('div', { 'class': 'ota-hot-foot' },
-		'热更新仅覆盖纯脚本插件文件，自动跳过现有 /etc/config/* 用户配置；每次更新前自动备份旧版并校验语法，支持一键回滚。');
+		'热更新在后台异步执行，仅覆盖纯脚本插件文件并自动跳过现有 /etc/config/* 用户配置；每次更新前自动备份旧版并校验语法，支持一键回滚。');
 
 	function setBanner(text, kind, showReload) {
 		banner.innerHTML = '';
@@ -1022,47 +1026,95 @@ function buildHotUpdateSection(initialHot) {
 		btnMain.classList.toggle('is-active', channel === 'main');
 	}
 
-	function applyOne(plugin, skipConfirm) {
+	function stopHotPoll() {
+		if (pollTimer) {
+			clearInterval(pollTimer);
+			pollTimer = null;
+		}
+	}
+
+	function applyOperationSnapshot(op) {
+		if (!op || !op.state) return;
+		if (op.state === 'running') {
+			opRunning = true;
+			busyId = op.current_id || 'batch';
+			setBanner(op.message || '后台热更新任务执行中…', 'warn', false);
+			return;
+		}
+		if (op.updated_at && op.updated_at <= lastOpAt && !opRunning)
+			return;
+		lastOpAt = op.updated_at || Date.now();
+		opRunning = false;
+		busyId = '';
+		stopHotPoll();
+		if (op.state === 'completed') {
+			setBanner('✓ ' + (op.message || '插件热更新完成'), 'ok', !!op.need_reload);
+		} else if (op.state === 'failed') {
+			setBanner(op.message || '后台热更新任务失败', 'err', !!op.need_reload);
+		}
+	}
+
+	function startHotPoll() {
+		stopHotPoll();
+		var errStreak = 0;
+		pollTimer = setInterval(function() {
+			callHotList().then(function(fresh) {
+				errStreak = 0;
+				if (!fresh || !Array.isArray(fresh.plugins)) return;
+				data = fresh;
+				applyOperationSnapshot(fresh.operation);
+				render();
+			}).catch(function() {
+				// Tolerate brief rpcd reload gap without falsely reporting failure
+				errStreak++;
+				if (errStreak >= 12) {
+					opRunning = false;
+					busyId = '';
+					stopHotPoll();
+					setBanner('与路由器通信短暂中断（可能正在重载 rpcd），请刷新页面确认最新状态。', 'warn', true);
+					render();
+				}
+			});
+		}, 1500);
+	}
+
+	function applyOne(plugin) {
 		var targetRef = plugin.remote_ref || (channel === 'main' ? 'main' : '');
 		var verHint = plugin.remote_version || (channel === 'main' ? 'main 最新提交' : '最新正式版');
-		var proceed = skipConfirm
-			? Promise.resolve(true)
-			: openSimpleConfirmModal(
-				(plugin.installed ? '确认热更新：' : '确认热安装：') + plugin.name,
-				'将从 ' + plugin.repo + ' 拉取 ' + verHint + '，执行 JSON/Shell 语法预检并自动创建旧版回滚备份后覆盖安装，全程不触碰 /etc/config/* 用户配置，无需重启路由器。',
-				'完成后会自动清理 LuCI 缓存并重载 rpcd；若更新的是主题或 OTA 页面本身，刷新浏览器即可看到新版界面。',
-				plugin.installed ? '开始热更新' : '开始热安装',
-				false
-			);
-
-		return proceed.then(function(ok) {
-			if (!ok)
-				return null;
+		openSimpleConfirmModal(
+			(plugin.installed ? '确认热更新：' : '确认热安装：') + plugin.name,
+			'将在路由器后台从 ' + plugin.repo + ' 拉取 ' + verHint + '，执行 JSON/Shell 语法预检并自动创建旧版回滚备份后覆盖安装，全程不触碰 /etc/config/* 用户配置，无需重启路由器。',
+			'完成后会自动清理 LuCI 缓存并安全重载 rpcd；若更新的是主题或 OTA 页面本身，刷新浏览器即可看到新版界面。',
+			plugin.installed ? '开始热更新' : '开始热安装',
+			false
+		).then(function(ok) {
+			if (!ok) return;
+			opRunning = true;
 			busyId = plugin.id;
-			setBanner('正在下载、校验并热更新 ' + plugin.name + '（' + verHint + '）…', 'warn', false);
+			setBanner('正在启动后台热更新：' + plugin.name + '（' + verHint + '）…', 'warn', false);
 			render();
-			return callHotApply(plugin.id, targetRef, channel).then(function(res) {
-				busyId = '';
+			callHotApply(plugin.id, targetRef, channel).then(function(res) {
 				if (!res || !res.ok) {
-					setBanner((plugin.name || plugin.id) + ' 热更新失败：' + ((res && res.error) || '未收到有效响应'), 'err', false);
-					return callHotList().then(function(fresh) {
-						if (fresh && Array.isArray(fresh.plugins)) data = fresh;
-						render();
-						return res;
-					});
-				}
-				var needReload = (plugin.id === 'zwrt' || plugin.id === 'zwrt-ota');
-				setBanner('✓ ' + (res.message || (plugin.name + ' 热更新完成')), 'ok', needReload);
-				return callHotList().then(function(fresh) {
-					if (fresh && Array.isArray(fresh.plugins)) data = fresh;
+					opRunning = false;
+					busyId = '';
+					setBanner((plugin.name || plugin.id) + ' 热更新启动失败：' + ((res && res.error) || '未收到有效响应'), 'err', false);
 					render();
-					return res;
-				});
+					return;
+				}
+				if (res.started) {
+					setBanner('正在下载、校验并热更新 ' + plugin.name + '…', 'warn', false);
+					startHotPoll();
+				} else {
+					opRunning = false;
+					busyId = '';
+					setBanner('✓ ' + (res.message || (plugin.name + ' 热更新完成')), 'ok', plugin.id === 'zwrt' || plugin.id === 'zwrt-ota');
+					callHotList().then(function(fresh) { if (fresh && Array.isArray(fresh.plugins)) data = fresh; render(); });
+				}
 			}).catch(function(err) {
+				opRunning = false;
 				busyId = '';
 				setBanner((plugin.name || plugin.id) + ' 热更新异常：' + err, 'err', false);
 				render();
-				return null;
 			});
 		});
 	}
@@ -1075,24 +1127,29 @@ function buildHotUpdateSection(initialHot) {
 			'确认回滚',
 			true
 		).then(function(ok) {
-			if (!ok)
-				return;
+			if (!ok) return;
+			opRunning = true;
 			busyId = plugin.id;
-			setBanner('正在回滚 ' + plugin.name + '…', 'warn', false);
+			setBanner('正在后台回滚 ' + plugin.name + '…', 'warn', false);
 			render();
 			callHotRollback(plugin.id).then(function(res) {
-				busyId = '';
 				if (!res || !res.ok) {
+					opRunning = false;
+					busyId = '';
 					setBanner(plugin.name + ' 回滚失败：' + ((res && res.error) || '未收到有效响应'), 'err', false);
-				} else {
-					var needReload = (plugin.id === 'zwrt' || plugin.id === 'zwrt-ota');
-					setBanner('✓ ' + (res.message || (plugin.name + ' 已回滚')), 'ok', needReload);
-				}
-				return callHotList().then(function(fresh) {
-					if (fresh && Array.isArray(fresh.plugins)) data = fresh;
 					render();
-				});
+					return;
+				}
+				if (res.started) {
+					startHotPoll();
+				} else {
+					opRunning = false;
+					busyId = '';
+					setBanner('✓ ' + (res.message || (plugin.name + ' 已回滚')), 'ok', plugin.id === 'zwrt' || plugin.id === 'zwrt-ota');
+					callHotList().then(function(fresh) { if (fresh && Array.isArray(fresh.plugins)) data = fresh; render(); });
+				}
 			}).catch(function(err) {
+				opRunning = false;
 				busyId = '';
 				setBanner(plugin.name + ' 回滚异常：' + err, 'err', false);
 				render();
@@ -1104,7 +1161,7 @@ function buildHotUpdateSection(initialHot) {
 		syncChannelButtons();
 		var list = (data && Array.isArray(data.plugins)) ? data.plugins : [];
 		var updatable = list.filter(function(p) { return p.installed && p.has_update; });
-		var anyBusy = checking || !!busyId;
+		var anyBusy = checking || opRunning || !!busyId;
 
 		btnCheck.disabled = pageDisabled || anyBusy;
 		btnCheck.textContent = checking ? '检查中…' : '检查插件更新';
@@ -1161,7 +1218,7 @@ function buildHotUpdateSection(initialHot) {
 				'class': 'ota-btn ota-btn-sm' + (p.has_update ? ' ota-btn-primary' : ''),
 				'disabled': (pageDisabled || anyBusy) ? 'disabled' : null
 			}, isThisBusy ? '处理中…' : (p.installed ? (p.has_update ? '立即热更新' : '同步覆盖') : '热安装'));
-			btnGo.addEventListener('click', function() { applyOne(p, false); });
+			btnGo.addEventListener('click', function() { applyOne(p); });
 			actBtns.push(btnGo);
 
 			if (p.has_backup) {
@@ -1238,34 +1295,31 @@ function buildHotUpdateSection(initialHot) {
 		if (!targets.length) return;
 		openSimpleConfirmModal(
 			'确认一键热更新 ' + targets.length + ' 个插件',
-			'即将依次热更新：' + targets.map(function(p) { return p.name + ' (' + p.remote_version + ')'; }).join('、') + '。',
-			'每个插件都会单独执行语法预检与旧版备份，保留用户配置且无需重启路由器。',
+			'将在路由器后台依次热更新：' + targets.map(function(p) { return p.name + ' (' + p.remote_version + ')'; }).join('、') + '。',
+			'每个插件都会单独执行语法预检与旧版备份，全部完成后统一重载一次 rpcd，不阻塞浏览器且无需重启路由器。',
 			'全部热更新',
 			false
 		).then(function(ok) {
 			if (!ok) return;
-			var needReload = false;
-			var doneCnt = 0;
-			var failNames = [];
-			var seq = Promise.resolve();
-			targets.forEach(function(p) {
-				seq = seq.then(function() {
-					return applyOne(p, true).then(function(res) {
-						if (res && res.ok) {
-							doneCnt++;
-							if (p.id === 'zwrt' || p.id === 'zwrt-ota') needReload = true;
-						} else {
-							failNames.push(p.name);
-						}
-					});
-				});
-			});
-			seq.then(function() {
-				if (failNames.length) {
-					setBanner('批量热更新完成：成功 ' + doneCnt + ' 个，失败：' + failNames.join('、'), 'err', needReload);
-				} else {
-					setBanner('✓ 全部 ' + doneCnt + ' 个 ZWRT 插件热更新成功（免重启已生效）', 'ok', needReload);
+			opRunning = true;
+			busyId = 'batch';
+			setBanner('正在启动批量热更新（共 ' + targets.length + ' 个插件）…', 'warn', false);
+			render();
+			var idsCsv = targets.map(function(p) { return p.id; }).join(',');
+			callHotApplyAll(idsCsv, channel).then(function(res) {
+				if (!res || !res.ok || !res.started) {
+					opRunning = false;
+					busyId = '';
+					setBanner('批量热更新启动失败：' + ((res && res.error) || '未收到有效响应'), 'err', false);
+					render();
+					return;
 				}
+				startHotPoll();
+			}).catch(function(err) {
+				opRunning = false;
+				busyId = '';
+				setBanner('批量热更新异常：' + err, 'err', false);
+				render();
 			});
 		});
 	});
@@ -1287,6 +1341,10 @@ function buildHotUpdateSection(initialHot) {
 		footNote
 	]);
 
+	if (opRunning) {
+		applyOperationSnapshot(data.operation);
+		startHotPoll();
+	}
 	render();
 
 	return {

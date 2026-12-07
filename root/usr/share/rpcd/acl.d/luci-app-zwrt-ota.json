@@ -30,6 +30,7 @@
 					"script_save",
 					"script_dryrun",
 					"hot_apply",
+					"hot_apply_all",
 					"hot_rollback"
 				]
 			},

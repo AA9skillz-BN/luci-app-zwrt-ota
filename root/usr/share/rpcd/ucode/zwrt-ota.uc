@@ -378,11 +378,41 @@ return {
 					return { ok: false, error: '目标版本标签格式无效' };
 				if (!valid_hot_channel(ch))
 					return { ok: false, error: '非法渠道参数' };
-				let args = 'hot-apply ' + id + (ref ? ' --ref ' + ref : '') + (ch ? ' --channel ' + ch : '');
+				let args = 'hot-apply --background ' + id + (ref ? ' --ref ' + ref : '') + (ch ? ' --channel ' + ch : '');
 				let r = run(args);
 				let parsed = parse_json(r.output, null);
 				if (!parsed)
-					return { ok: false, error: trim(r.output) || '插件热更新执行失败' };
+					return { ok: false, error: trim(r.output) || '插件热更新启动失败' };
+				return parsed;
+			}
+		},
+
+		hot_apply_all: {
+			args: { ids: '', channel: '' },
+			call: function(req) {
+				if (!enabled())
+					return { ok: false, error: 'OTA 页面操作已关闭' };
+				let ids_raw = trim(req.args.ids ?? '');
+				let ch = req.args.channel ?? 'release';
+				if (!valid_hot_channel(ch))
+					return { ok: false, error: '非法渠道参数' };
+				let clean = [];
+				if (ids_raw != '') {
+					let parts = split(ids_raw, ',');
+					for (let i = 0; i < length(parts); i++) {
+						let tok = trim(parts[i]);
+						if (tok == '') continue;
+						if (!valid_hot_id(tok))
+							return { ok: false, error: '包含非法插件标识' };
+						push(clean, tok);
+					}
+				}
+				let ids_arg = length(clean) > 0 ? (' --ids ' + join(',', clean)) : '';
+				let args = 'hot-apply-all --background' + (ch ? ' --channel ' + ch : '') + ids_arg;
+				let r = run(args);
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '批量热更新启动失败' };
 				return parsed;
 			}
 		},
@@ -395,10 +425,10 @@ return {
 				let id = req.args.id ?? '';
 				if (!valid_hot_id(id))
 					return { ok: false, error: '非法或不支持的插件标识' };
-				let r = run('hot-rollback ' + id);
+				let r = run('hot-rollback --background ' + id);
 				let parsed = parse_json(r.output, null);
 				if (!parsed)
-					return { ok: false, error: trim(r.output) || '插件回滚失败' };
+					return { ok: false, error: trim(r.output) || '插件回滚启动失败' };
 				return parsed;
 			}
 		}
