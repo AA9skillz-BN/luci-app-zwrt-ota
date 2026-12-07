@@ -125,16 +125,34 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
+var OTA_ASSET_VER = '1.1.3';
+
+var HOT_PLUGIN_ICONS = {
+	'zwrt-dash': '◫',
+	'zwrt': '✦',
+	'zwrt-ota': '⚡',
+	'zwrt-fancontrol': '❖',
+	'zwrt-turboacc': '≫'
+};
+
 function loadStylesheet() {
-	if (document.getElementById('zwrt-ota-styles'))
-		return;
-	var href = (typeof L !== 'undefined' && typeof L.resource === 'function')
+	var base = (typeof L !== 'undefined' && typeof L.resource === 'function')
 		? L.resource('view/zwrt-ota/overview.css')
 		: '/luci-static/resources/view/zwrt-ota/overview.css';
+	var href = base + (base.indexOf('?') >= 0 ? '&' : '?') + 'zwrt_v=' + OTA_ASSET_VER;
+	var existing = document.getElementById('zwrt-ota-styles');
+	if (existing) {
+		if (existing.getAttribute('data-ver') === OTA_ASSET_VER)
+			return;
+		existing.href = href;
+		existing.setAttribute('data-ver', OTA_ASSET_VER);
+		return;
+	}
 	var link = document.createElement('link');
 	link.id = 'zwrt-ota-styles';
 	link.rel = 'stylesheet';
 	link.href = href;
+	link.setAttribute('data-ver', OTA_ASSET_VER);
 	document.head.appendChild(link);
 }
 
@@ -1202,14 +1220,24 @@ function buildHotUpdateSection(initialHot) {
 
 			var verNodes = [];
 			if (p.installed) {
-				verNodes.push(E('span', { 'class': 'ota-chip' }, '当前: ' + (p.local_version || '未知')));
-				verNodes.push(E('span', { 'class': 'ota-hot-src ' + (p.local_source === 'hot' ? 'is-hot' : '') },
-					p.local_source === 'hot' ? '已热更' : '固件内置'));
+				verNodes.push(E('div', { 'class': 'ota-hot-vercol' }, [
+					E('span', { 'class': 'ota-hot-verlbl' }, '当前版本'),
+					E('div', { 'class': 'ota-hot-verval' }, [
+						E('span', { 'class': 'ota-chip' }, p.local_version || '未知'),
+						E('span', { 'class': 'ota-hot-src ' + (p.local_source === 'hot' ? 'is-hot' : '') },
+							p.local_source === 'hot' ? '已热更' : '固件内置')
+					])
+				]));
 			}
 			if (p.remote_version) {
-				verNodes.push(E('span', { 'class': 'ota-hot-arrow' }, '→'));
-				verNodes.push(E('span', { 'class': 'ota-chip' + (p.has_update ? ' is-hot-new' : '') },
-					'最新: ' + p.remote_version));
+				if (p.installed)
+					verNodes.push(E('span', { 'class': 'ota-hot-arrow' }, '→'));
+				verNodes.push(E('div', { 'class': 'ota-hot-vercol' }, [
+					E('span', { 'class': 'ota-hot-verlbl' }, channel === 'main' ? '远端主干' : '最新正式版'),
+					E('div', { 'class': 'ota-hot-verval' }, [
+						E('span', { 'class': 'ota-chip' + (p.has_update ? ' is-hot-new' : '') }, p.remote_version)
+					])
+				]));
 			}
 
 			var actBtns = [];
@@ -1232,21 +1260,31 @@ function buildHotUpdateSection(initialHot) {
 				actBtns.push(btnRb);
 			}
 
+			var glyph = HOT_PLUGIN_ICONS[p.id] || '◈';
+			var bodyChildren = [
+				E('div', { 'class': 'ota-hot-desc' }, p.desc || '')
+			];
+			if (verNodes.length > 0)
+				bodyChildren.push(E('div', { 'class': 'ota-hot-verbox' }, verNodes));
+			if (p.notes)
+				bodyChildren.push(E('div', { 'class': 'ota-hot-notes', 'title': p.notes }, p.notes));
+
 			var cardItem = E('div', {
 				'class': 'ota-hot-item' + (p.has_update ? ' is-update' : '') + (!p.installed ? ' is-uninstalled' : '')
 			}, [
-				E('div', { 'class': 'ota-hot-top' }, [
-					E('div', { 'style': 'min-width:0' }, [
-						E('div', { 'class': 'ota-hot-name' }, p.name),
-						E('div', { 'class': 'ota-hot-pkg' }, p.pkg)
+				E('div', { 'class': 'ota-hot-head' }, [
+					E('div', { 'class': 'ota-hot-ident' }, [
+						E('span', { 'class': 'ota-hot-icon' + (p.has_update ? ' is-update' : (p.installed ? ' is-ok' : '')) }, glyph),
+						E('div', { 'style': 'min-width:0' }, [
+							E('div', { 'class': 'ota-hot-name' }, p.name),
+							E('div', { 'class': 'ota-hot-pkg' }, p.pkg)
+						])
 					]),
 					stPill
 				]),
-				E('div', { 'class': 'ota-hot-desc' }, p.desc || ''),
-				E('div', { 'class': 'ota-hot-vers' }, verNodes),
-				p.notes ? E('div', { 'class': 'ota-hot-notes', 'title': p.notes }, p.notes) : E('span', {}, ''),
+				E('div', { 'class': 'ota-hot-body' }, bodyChildren),
 				E('div', { 'class': 'ota-hot-actions' }, [
-					E('span', { 'class': 'ota-hot-time' }, p.updated_at ? ('热更于 ' + fmtTime(p.updated_at)) : p.repo),
+					E('span', { 'class': 'ota-hot-time', 'title': p.repo }, p.updated_at ? ('热更于 ' + fmtTime(p.updated_at)) : p.repo),
 					E('div', { 'class': 'ota-hot-btns' }, actBtns)
 				])
 			]);

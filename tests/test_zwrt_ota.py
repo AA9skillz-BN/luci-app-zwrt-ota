@@ -92,12 +92,15 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("ui.showModal(", js_text)
         self.assertIn("luci.zwrt_ota", js_text)
         self.assertIn("view/zwrt-ota/overview.css", js_text)
+        self.assertIn("zwrt_v=", js_text)
         self.assertNotIn("confirm(", js_text)
         for text in (js_text, css_text):
             self.assertNotIn("#333", text)
             self.assertNotIn("#e6e6e6", text)
         self.assertIn(".ota-page", css_text)
         self.assertIn("--ota-bg", css_text)
+        self.assertIn(".ota-hot-head", css_text)
+        self.assertIn(".ota-hot-verbox", css_text)
 
         if NODE:
             res = subprocess.run([NODE, "--check", str(js_path)], text=True, capture_output=True)
