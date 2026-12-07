@@ -53,6 +53,14 @@ function valid_channel_token(v) {
 	return type(v) == 'string' && (v == '' || (length(v) <= 96 && match(v, /^[A-Za-z0-9._-]+$/)));
 }
 
+function valid_hot_id(id) {
+	return id == 'zwrt-dash' || id == 'zwrt' || id == 'zwrt-ota' || id == 'zwrt-fancontrol' || id == 'zwrt-turboacc';
+}
+
+function valid_hot_channel(ch) {
+	return ch == '' || ch == 'release' || ch == 'main';
+}
+
 function parse_json(s, fallback) {
 	if (!s || length(trim(s)) == 0)
 		return fallback;
@@ -323,6 +331,75 @@ return {
 				if (!enabled())
 					return { error: 'OTA 页面操作已关闭' };
 				return run_with_temp_script('script-dryrun', req.args.content ?? '');
+			}
+		},
+
+		hot_list: {
+			call: function() {
+				let r = run('hot-list');
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '无法读取 ZWRT 插件状态', plugins: [] };
+				return parsed;
+			}
+		},
+
+		hot_check: {
+			args: { id: '', channel: '' },
+			call: function(req) {
+				if (!enabled())
+					return { ok: false, error: 'OTA 页面操作已关闭' };
+				let id = req.args.id ?? '';
+				let ch = req.args.channel ?? 'release';
+				if (id != '' && !valid_hot_id(id))
+					return { ok: false, error: '未知插件标识' };
+				if (!valid_hot_channel(ch))
+					return { ok: false, error: '非法渠道参数' };
+				let args = 'hot-check' + (id ? ' --id ' + id : '') + (ch ? ' --channel ' + ch : '');
+				let r = run(args);
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '插件检查无有效返回', plugins: [] };
+				return parsed;
+			}
+		},
+
+		hot_apply: {
+			args: { id: '', ref: '', channel: '' },
+			call: function(req) {
+				if (!enabled())
+					return { ok: false, error: 'OTA 页面操作已关闭' };
+				let id = req.args.id ?? '';
+				let ref = trim(req.args.ref ?? '');
+				let ch = req.args.channel ?? 'release';
+				if (!valid_hot_id(id))
+					return { ok: false, error: '非法或不支持的插件标识' };
+				if (ref != '' && !valid_tag(ref))
+					return { ok: false, error: '目标版本标签格式无效' };
+				if (!valid_hot_channel(ch))
+					return { ok: false, error: '非法渠道参数' };
+				let args = 'hot-apply ' + id + (ref ? ' --ref ' + ref : '') + (ch ? ' --channel ' + ch : '');
+				let r = run(args);
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '插件热更新执行失败' };
+				return parsed;
+			}
+		},
+
+		hot_rollback: {
+			args: { id: '' },
+			call: function(req) {
+				if (!enabled())
+					return { ok: false, error: 'OTA 页面操作已关闭' };
+				let id = req.args.id ?? '';
+				if (!valid_hot_id(id))
+					return { ok: false, error: '非法或不支持的插件标识' };
+				let r = run('hot-rollback ' + id);
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '插件回滚失败' };
+				return parsed;
 			}
 		}
 	}

@@ -458,13 +458,96 @@
 .ota-cli-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--ota-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .ota-banner { padding: 10px 12px; border-radius: 10px; font-size: 12.5px; border: 1px solid var(--ota-line); background: var(--ota-sub); }
+.ota-banner.is-ok { border-color: color-mix(in srgb, var(--ota-ok) 40%, transparent); background: color-mix(in srgb, var(--ota-ok) 10%, transparent); color: var(--ota-fg); }
 .ota-banner.is-warn { border-color: color-mix(in srgb, var(--ota-warn) 45%, transparent); background: color-mix(in srgb, var(--ota-warn) 10%, transparent); color: var(--ota-fg); }
 .ota-banner.is-err { border-color: color-mix(in srgb, var(--ota-err) 45%, transparent); background: color-mix(in srgb, var(--ota-err) 10%, transparent); color: var(--ota-err); }
+
+/* ZWRT Plugin Hot-Update Grid */
+.ota-hot-head-ctrl { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ota-hot-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ota-hot-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+
+.ota-hot-item {
+	background: var(--ota-sub);
+	border: 1px solid var(--ota-line);
+	border-radius: 12px;
+	padding: 13px 14px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-width: 0;
+	transition: border-color .16s, background .16s;
+}
+
+.ota-hot-item.is-update {
+	border-color: color-mix(in srgb, var(--ota-brand) 48%, transparent);
+	background: color-mix(in srgb, var(--ota-brand) 6%, var(--ota-sub));
+}
+
+.ota-hot-item.is-uninstalled { opacity: .78; }
+
+.ota-hot-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.ota-hot-name { font-size: 14px; font-weight: 700; color: var(--ota-fg); line-height: 1.3; }
+.ota-hot-pkg { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--ota-muted); margin-top: 2px; }
+.ota-hot-desc { font-size: 12px; color: var(--ota-muted); line-height: 1.45; }
+
+.ota-hot-vers { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ota-hot-arrow { color: var(--ota-muted); font-weight: 700; font-size: 12px; }
+.ota-hot-src {
+	font-size: 11px;
+	font-weight: 600;
+	padding: 1px 7px;
+	border-radius: 5px;
+	background: var(--ota-bg);
+	border: 1px solid var(--ota-line);
+	color: var(--ota-muted);
+}
+.ota-hot-src.is-hot {
+	color: var(--ota-ok);
+	border-color: color-mix(in srgb, var(--ota-ok) 38%, transparent);
+	background: color-mix(in srgb, var(--ota-ok) 11%, transparent);
+}
+.ota-chip.is-hot-new {
+	color: var(--ota-brand);
+	border-color: color-mix(in srgb, var(--ota-brand) 42%, transparent);
+	font-weight: 700;
+}
+
+.ota-hot-notes {
+	font-size: 11.5px;
+	color: var(--ota-muted);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.ota-hot-actions {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-top: auto;
+	padding-top: 8px;
+	border-top: 1px solid var(--ota-line);
+}
+
+.ota-hot-time {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 11px;
+	color: var(--ota-muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ota-hot-btns { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.ota-hot-foot { margin-top: 10px; font-size: 12px; color: var(--ota-muted); }
 
 @media (max-width: 780px) {
 	.ota-compare { grid-template-columns: 1fr; }
 	.ota-arrow { transform: rotate(90deg); padding: 0; }
 	.ota-steps { grid-template-columns: repeat(2, 1fr); }
 	.ota-plugin-grid { grid-template-columns: 1fr; }
+	.ota-hot-grid { grid-template-columns: 1fr; }
 	.ota-bottom { grid-template-columns: 1fr; }
 }

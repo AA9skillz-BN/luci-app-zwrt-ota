@@ -39,6 +39,10 @@ CACHE_FILE=/tmp/zwrt-ota-check.json
 OP_FILE=/tmp/zwrt-ota-operation.json
 OP_LOG=/tmp/zwrt-ota-operation.log
 LOCK=/var/lock/zwrt-ota.lock
+HOT_ROOT="${ZWRT_OTA_HOT_ROOT:-}"
+HOT_STATE_DIR="${HOT_ROOT}/etc/zwrt-ota-hotplug"
+HOT_CACHE_FILE="/tmp/zwrt-ota-hot-check.json"
+HOT_MAX_TAR_BYTES=8388608
 RUNTIME_ABI_FILE=/usr/share/zwrt-ota/runtime-abi
 OTA_SCRIPT=/usr/sbin/zwrt-ota
 SYSINFO_MODEL_FILE=/tmp/sysinfo/model
@@ -213,11 +217,12 @@ valid_tag() {
 KNOWN_KEEP_MODULES='
 network_wifi|基础网络与 Wi-Fi|core|Wi-Fi 名称密码、LAN IP、DHCP、防火墙、登录密码与 SSH 密钥|/etc/config/network /etc/config/wireless /etc/config/dhcp /etc/config/firewall /etc/config/system /etc/config/dropbear /etc/config/uhttpd /etc/passwd /etc/shadow /etc/dropbear
 zwrt_theme|ZWRT 主题与壁纸|plugin|ZWRT 极光主题外观、明暗模式、强调色、自定义壁纸与 LuCI 偏好|/etc/config/zwrt /etc/config/luci /www/luci-static/zwrt/wallpapers
+zwrt_dash|ZWRT 硬件仪表盘|plugin|仪表盘设备自定义备注名、图标与界面偏好设置|/etc/config/zwrt_dash
 fm350|FM350-GL 5G 模组|plugin|拨号 APN/CID、锁频参数、短信归档、IMEI 备份与 MTU 缓存|/etc/config/fm350 /etc/fm350 /etc/ap3000m-mtu
 openbox|Open-Box 代理与面板|plugin|sing-box 内核、节点订阅、规则集、面板数据与自启脚本|/opt/open-box /etc/init.d/openbox /etc/init.d/openbox-panel /etc/rc.d/S98openbox-panel /etc/rc.d/S99openbox /usr/share/luci/menu.d/luci-app-openbox.json /usr/share/rpcd/acl.d/luci-app-openbox.json /www/luci-static/resources/view/openbox
 openclash|OpenClash 代理|plugin|订阅配置与规则（未改动的内置内核自动跳过以使用新固件内核）|/etc/config/openclash /etc/openclash
 turboacc|TurboACC 网络加速|plugin|软/硬件流卸载、FullCone NAT 与 BBR 拥塞控制|/etc/config/turboacc
-fancontrol|风扇温控 (FanControl)|plugin|温控曲线、自动策略与 PWM 档位配置|/etc/config/airpi-fan
+fancontrol|风扇温控 (FanControl)|plugin|温控曲线、自动策略与 PWM 档位配置|/etc/config/zwrt_fancontrol /etc/config/airpi-fan
 aurora|Aurora 主题配置|plugin|Aurora 主题样式与界面选项|/etc/config/aurora
 ttyd|ttyd 网页终端|plugin|浏览器终端端口与认证设置|/etc/config/ttyd
 natmap|NATMap 内网穿透|plugin|STUN 穿透与端口映射规则|/etc/config/natmap
@@ -226,7 +231,7 @@ ap_toolbox|快捷工具箱状态|plugin|工具箱保存的 ULA 前缀与优化�
 
 is_known_config_name() {
 	case "$1" in
-		network|wireless|dhcp|firewall|system|dropbear|uhttpd|zwrt|zwrt_ota|fm350|openclash|turboacc|airpi-fan|aurora|luci|ttyd|natmap|ap3000m_ota|ucitrack|rpcd|fstab|ubootenv|openssl|luci_plugins|bridger)
+		network|wireless|dhcp|firewall|system|dropbear|uhttpd|zwrt|zwrt_dash|zwrt_ota|zwrt_fancontrol|fm350|openclash|turboacc|airpi-fan|aurora|luci|ttyd|natmap|ap3000m_ota|ucitrack|rpcd|fstab|ubootenv|openssl|luci_plugins|bridger)
 			return 0 ;;
 		*) return 1 ;;
 	esac
@@ -1343,6 +1348,684 @@ cmd_self_update() (
 	log "已更新到 $tag 的 OTA 脚本（旧版备份：$OTA_SCRIPT.bak）"
 )
 
+# ---------- ZWRT 纯脚本插件在线热更新引擎（免刷机 · 免重启 · 自动备份回滚） ----------
+# 格式: id|pkg|name|repo|subdir|probe_path|reload_svc|desc
+ZWRT_HOT_PLUGINS='
+zwrt-dash|luci-app-zwrt-dash|ZWRT 硬件仪表盘|AA9skillz-BN/luci-app-zwrt-dash|.|/www/luci-static/resources/view/zwrt-dash/overview.js|rpcd|动态网络拓扑、CNC 数字孪生、5 分钟示波器与终端洞察
+zwrt|luci-theme-zwrt|ZWRT 极光主题|AA9skillz-BN/luci-theme-zwrt|.|/www/luci-static/zwrt/cascade.css|rpcd|极光玻璃界面、五色主题、壁纸管理与命令面板
+zwrt-ota|luci-app-zwrt-ota|ZWRT 在线升级|AA9skillz-BN/luci-app-zwrt-ota|.|/usr/sbin/zwrt-ota|rpcd|多机型固件 OTA 升级、刷前预检与插件热更新引擎
+zwrt-fancontrol|luci-app-zwrt-fancontrol|ZWRT 温控风扇|AA9skillz-BN/luci-app-zwrt-fancontrol|luci-app-zwrt-fancontrol|/usr/bin/zwrt-fand|zwrt-fancontrol|多源温度感知、平滑/阶梯调速曲线与高温保护
+zwrt-turboacc|luci-app-zwrt-turboacc|ZWRT TurboACC|AA9skillz-BN/luci-app-zwrt-turboacc|.|/usr/share/ucode/zwrt_turboacc/core.uc|rpcd|firewall4 硬件/SFE 卸载、FullCone NAT、BBR 与冲突体检
+'
+
+hot_valid_id() {
+	case "$1" in
+		zwrt-dash|zwrt|zwrt-ota|zwrt-fancontrol|zwrt-turboacc) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+hot_valid_ref() {
+	case "$1" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+	return 0
+}
+
+hot_plugin_meta() {
+	local want="$1"
+	printf '%s\n' "$ZWRT_HOT_PLUGINS" | while IFS='|' read -r id pkg name repo subdir probe svc desc; do
+		[ "$id" = "$want" ] || continue
+		printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$id" "$pkg" "$name" "$repo" "$subdir" "$probe" "$svc" "$desc"
+		return 0
+	done
+}
+
+hot_norm_ver() {
+	local v="${1:-}"
+	v=$(printf '%s' "$v" | sed 's/^[vV]//; s/-r[0-9][0-9]*$//; s/-[0-9][0-9]*$//')
+	printf '%s' "$v"
+}
+
+hot_detect_pkg_version() {
+	local id="$1" pkg="$2"
+	local st_file="${HOT_STATE_DIR}/${id}.json"
+	if [ -s "$st_file" ]; then
+		local hv
+		hv=$(jq -r '.version // empty' "$st_file" 2>/dev/null || true)
+		if [ -n "$hv" ]; then
+			printf '%s' "$hv"
+			return 0
+		fi
+	fi
+
+	# 1) opkg control metadata
+	local ctrl="${HOT_ROOT}/usr/lib/opkg/info/${pkg}.control"
+	if [ -r "$ctrl" ]; then
+		local ov
+		ov=$(sed -n 's/^Version:[[:space:]]*//p' "$ctrl" | head -n 1 | tr -d '\r')
+		if [ -n "$ov" ]; then
+			printf 'v%s' "$(hot_norm_ver "$ov")"
+			return 0
+		fi
+	fi
+
+	# 2) apk database (ImmortalWrt 25.12+)
+	local apkdb="${HOT_ROOT}/lib/apk/db/installed"
+	if [ -r "$apkdb" ]; then
+		local av
+		av=$(awk -v p="$pkg" '
+			$0 == "P:" p { hit=1; next }
+			hit && /^V:/ { print substr($0, 3); exit }
+			hit && /^$/ { hit=0 }
+		' "$apkdb" 2>/dev/null | tr -d '\r')
+		if [ -n "$av" ]; then
+			printf 'v%s' "$(hot_norm_ver "$av")"
+			return 0
+		fi
+	fi
+
+	# 3) Fallback: inspect installed ucode version markers when opkg/apk metadata absent
+	case "$id" in
+		zwrt-dash)
+			local dv
+			dv=$(sed -n "s/.*version:[[:space:]]*'\([0-9][0-9.]*\)'.*/\1/p" "${HOT_ROOT}/usr/share/rpcd/ucode/zwrt-dash.uc" 2>/dev/null | head -n 1)
+			[ -n "$dv" ] && { printf 'v%s' "$dv"; return 0; }
+			;;
+	esac
+	printf ''
+}
+
+hot_fetch_remote_meta() {
+	local repo="$1" channel="${2:-release}"
+	local url resp tag sha pub notes ref
+
+	if [ "$channel" = "main" ]; then
+		url="https://api.github.com/repos/$repo/commits/main"
+		resp=$(curl -fsSL --connect-timeout 8 --max-time 20 \
+			-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.1' "$url" 2>/dev/null) || return 1
+		sha=$(printf '%s' "$resp" | jq -r '.sha // empty' 2>/dev/null)
+		[ -n "$sha" ] || return 1
+		pub=$(printf '%s' "$resp" | jq -r '.commit.committer.date // .commit.author.date // ""' 2>/dev/null)
+		notes=$(printf '%s' "$resp" | jq -r '(.commit.message // "") | split("\n")[0]' 2>/dev/null)
+		tag="main@$(printf '%s' "$sha" | cut -c1-7)"
+		ref="main"
+		jq -cn --arg version "$tag" --arg ref "$ref" --arg sha "$sha" \
+			--arg published_at "$pub" --arg notes "$notes" --arg channel "main" \
+			'{version:$version,ref:$ref,sha:$sha,published_at:$published_at,notes:$notes,channel:$channel}'
+		return 0
+	fi
+
+	url="https://api.github.com/repos/$repo/releases/latest"
+	resp=$(curl -fsSL --connect-timeout 8 --max-time 20 \
+		-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.1' "$url" 2>/dev/null)
+	if [ -n "$resp" ]; then
+		tag=$(printf '%s' "$resp" | jq -r 'select(.draft != true) | .tag_name // empty' 2>/dev/null)
+		if [ -n "$tag" ] && hot_valid_ref "$tag"; then
+			pub=$(printf '%s' "$resp" | jq -r '.published_at // .created_at // ""' 2>/dev/null)
+			notes=$(printf '%s' "$resp" | jq -r '(.name // .body // "") | split("\n")[0] | .[0:140]' 2>/dev/null)
+			jq -cn --arg version "$tag" --arg ref "$tag" --arg sha "" \
+				--arg published_at "$pub" --arg notes "$notes" --arg channel "release" \
+				'{version:$version,ref:$ref,sha:$sha,published_at:$published_at,notes:$notes,channel:$channel}'
+			return 0
+		fi
+	fi
+
+	# Fallback to main branch if repository has no published release tag yet
+	hot_fetch_remote_meta "$repo" main
+}
+
+hot_download_archive() {
+	local repo="$1" ref="$2" dest="$3"
+	local raw_url ok=0 m url
+	if [ "$ref" = "main" ]; then
+		raw_url="https://github.com/$repo/archive/refs/heads/main.tar.gz"
+	else
+		raw_url="https://github.com/$repo/archive/refs/tags/$ref.tar.gz"
+	fi
+
+	local mfile="/tmp/.zwrt-ota-hot-mirrors.$$"
+	mirror_list > "$mfile" 2>/dev/null || : > "$mfile"
+	if [ -s "$mfile" ]; then
+		while read -r m; do
+			[ -n "$m" ] || continue
+			case "$m" in
+				*/) url="${m}${raw_url}" ;;
+				*)  url="${m}/${raw_url}" ;;
+			esac
+			if curl -fL --connect-timeout 8 --max-time 45 --max-filesize "$HOT_MAX_TAR_BYTES" \
+				-o "$dest" "$url" >/dev/null 2>&1; then
+				ok=1
+				break
+			fi
+			rm -f "$dest"
+		done < "$mfile"
+	fi
+	rm -f "$mfile"
+
+	if [ "$ok" = "0" ]; then
+		if ! curl -fL --connect-timeout 8 --max-time 45 --max-filesize "$HOT_MAX_TAR_BYTES" \
+			-o "$dest" "$raw_url" >/dev/null 2>&1; then
+			rm -f "$dest"
+			return 1
+		fi
+	fi
+	[ -s "$dest" ]
+}
+
+hot_target_mode() {
+	local dst_rel="$1" src_file="$2"
+	case "$dst_rel" in
+		etc/config/*)
+			printf '0600' ;;
+		usr/sbin/*|usr/bin/*|etc/init.d/*|etc/uci-defaults/*|usr/share/ucode/zwrt_turboacc/main.uc)
+			printf '0755' ;;
+		*)
+			if [ -x "$src_file" ]; then
+				printf '0755'
+			else
+				printf '0644'
+			fi
+			;;
+	esac
+}
+
+hot_is_protected_config() {
+	case "$1" in
+		etc/config/*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+hot_reload_runtime() {
+	local svc="$1"
+	rm -f "${HOT_ROOT}/tmp/luci-indexcache" "${HOT_ROOT}/tmp/luci-indexcache."* 2>/dev/null || true
+	rm -rf "${HOT_ROOT}/tmp/luci-modulecache" 2>/dev/null || true
+	# Only reload host init services when operating on real root filesystem
+	[ -z "$HOT_ROOT" ] || return 0
+	if [ "$svc" = "zwrt-fancontrol" ] && [ -x /etc/init.d/zwrt-fancontrol ]; then
+		(sleep 1; /etc/init.d/zwrt-fancontrol restart >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
+	fi
+	if [ -x /etc/init.d/rpcd ]; then
+		# Defer rpcd reload by 1s so active LuCI HTTP RPC reply returns cleanly first
+		(sleep 1; /etc/init.d/rpcd reload >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
+	fi
+}
+
+hot_build_item_json() {
+	local id="$1" pkg="$2" name="$3" repo="$4" probe="$5" desc="$6" cache_json="$7"
+	local installed=false local_ver="" local_ref="" local_src="firmware" updated_at=0
+	local has_backup=false backup_ver=""
+	if [ -e "${HOT_ROOT}${probe}" ] || [ -L "${HOT_ROOT}${probe}" ]; then
+		installed=true
+		local_ver=$(hot_detect_pkg_version "$id" "$pkg")
+	fi
+
+	local st_file="${HOT_STATE_DIR}/${id}.json"
+	if [ -s "$st_file" ]; then
+		local_src="hot"
+		local_ref=$(jq -r '.ref // ""' "$st_file" 2>/dev/null || true)
+		updated_at=$(jq -r '.updated_at // 0' "$st_file" 2>/dev/null || printf '0')
+		case "$updated_at" in ''|*[!0-9]*) updated_at=0 ;; esac
+	fi
+
+	local bak_tar="${HOT_STATE_DIR}/backups/${id}.tar.gz"
+	local bak_add="${HOT_STATE_DIR}/backups/${id}.added"
+	local bak_meta="${HOT_STATE_DIR}/backups/${id}.bak.json"
+	if [ -f "$bak_tar" ] || [ -f "$bak_add" ]; then
+		has_backup=true
+		if [ -s "$bak_meta" ]; then
+			backup_ver=$(jq -r '.version // ""' "$bak_meta" 2>/dev/null || true)
+		fi
+	fi
+
+	local rem_ver="" rem_ref="" rem_sha="" rem_pub="" rem_notes="" rem_chan="" rem_err="" has_upd=false
+	if [ -n "$cache_json" ] && [ "$cache_json" != "null" ]; then
+		rem_ver=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].version // ""' 2>/dev/null || true)
+		rem_ref=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].ref // ""' 2>/dev/null || true)
+		rem_sha=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].sha // ""' 2>/dev/null || true)
+		rem_pub=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].published_at // ""' 2>/dev/null || true)
+		rem_notes=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].notes // ""' 2>/dev/null || true)
+		rem_chan=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].channel // ""' 2>/dev/null || true)
+		rem_err=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].error // ""' 2>/dev/null || true)
+	fi
+
+	if [ "$installed" = "true" ] && [ -n "$rem_ver" ] && [ -z "$rem_err" ]; then
+		if [ "$rem_chan" = "main" ]; then
+			[ "$local_ver" != "$rem_ver" ] && has_upd=true
+		else
+			local nv_l nv_r
+			nv_l=$(hot_norm_ver "$local_ver")
+			nv_r=$(hot_norm_ver "$rem_ver")
+			if [ -z "$nv_l" ] || [ "$nv_l" != "$nv_r" ]; then
+				has_upd=true
+			fi
+		fi
+	fi
+
+	jq -cn \
+		--arg id "$id" --arg pkg "$pkg" --arg name "$name" --arg repo "$repo" --arg desc "$desc" \
+		--argjson installed "$installed" --arg local_version "$local_ver" --arg local_ref "$local_ref" \
+		--arg local_source "$local_src" --argjson updated_at "$updated_at" \
+		--argjson has_backup "$has_backup" --arg backup_version "$backup_ver" \
+		--arg remote_version "$rem_ver" --arg remote_ref "$rem_ref" --arg remote_sha "$rem_sha" \
+		--arg published_at "$rem_pub" --arg notes "$rem_notes" --arg channel "$rem_chan" \
+		--arg error "$rem_err" --argjson has_update "$has_upd" \
+		'{id:$id,pkg:$pkg,name:$name,repo:$repo,desc:$desc,installed:$installed,
+		  local_version:$local_version,local_ref:$local_ref,local_source:$local_source,updated_at:$updated_at,
+		  has_backup:$has_backup,backup_version:$backup_version,
+		  remote_version:$remote_version,remote_ref:$remote_ref,remote_sha:$remote_sha,
+		  published_at:$published_at,notes:$notes,channel:$channel,error:$error,has_update:$has_update}'
+}
+
+cmd_hot_list() {
+	local cache_json="null" checked_at=0 channel="release"
+	if [ -s "$HOT_CACHE_FILE" ]; then
+		cache_json=$(cat "$HOT_CACHE_FILE" 2>/dev/null || printf 'null')
+		checked_at=$(printf '%s' "$cache_json" | jq -r '.checked_at // 0' 2>/dev/null || printf '0')
+		channel=$(printf '%s' "$cache_json" | jq -r '.channel // "release"' 2>/dev/null || printf 'release')
+		case "$checked_at" in ''|*[!0-9]*) checked_at=0 ;; esac
+	fi
+
+	local tmp_rows="/tmp/.zwrt-ota-hot-list.$$"
+	: > "$tmp_rows"
+	printf '%s\n' "$ZWRT_HOT_PLUGINS" | while IFS='|' read -r id pkg name repo subdir probe svc desc; do
+		[ -n "$id" ] || continue
+		hot_build_item_json "$id" "$pkg" "$name" "$repo" "$probe" "$desc" "$cache_json" >> "$tmp_rows"
+	done
+
+	local items_json upd_cnt
+	items_json=$(jq -s '.' "$tmp_rows" 2>/dev/null || printf '[]')
+	rm -f "$tmp_rows"
+	upd_cnt=$(printf '%s' "$items_json" | jq '[.[] | select(.installed == true and .has_update == true)] | length' 2>/dev/null || printf '0')
+
+	jq -n --argjson ok true --argjson checked_at "$checked_at" --arg channel "$channel" \
+		--argjson updates_count "$upd_cnt" --argjson plugins "$items_json" \
+		'{ok:$ok,checked_at:$checked_at,channel:$channel,updates_count:$updates_count,plugins:$plugins}'
+}
+
+cmd_hot_check() {
+	local only_id="" channel="release"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--id) shift; only_id="${1:-}" ;;
+			--channel) shift; channel="${1:-release}" ;;
+		esac
+		shift
+	done
+	case "$channel" in release|main) ;; *) channel="release" ;; esac
+	if [ -n "$only_id" ]; then
+		hot_valid_id "$only_id" || { jq -n '{ok:false,error:"未知插件标识"}'; return 1; }
+	fi
+
+	local items_obj='{}'
+	if [ -n "$only_id" ] && [ -s "$HOT_CACHE_FILE" ]; then
+		items_obj=$(jq -c '.items // {}' "$HOT_CACHE_FILE" 2>/dev/null || printf '{}')
+	fi
+
+	local tmp_map="/tmp/.zwrt-ota-hot-map.$$"
+	printf '%s\n' "$items_obj" > "$tmp_map"
+
+	printf '%s\n' "$ZWRT_HOT_PLUGINS" | while IFS='|' read -r id pkg name repo subdir probe svc desc; do
+		[ -n "$id" ] || continue
+		[ -z "$only_id" ] || [ "$id" = "$only_id" ] || continue
+		local cur_map entry
+		cur_map=$(cat "$tmp_map")
+		if entry=$(hot_fetch_remote_meta "$repo" "$channel"); then
+			printf '%s' "$cur_map" | jq -c --arg id "$id" --argjson e "$entry" '. + {($id): $e}' > "$tmp_map.new" && mv -f "$tmp_map.new" "$tmp_map"
+		else
+			printf '%s' "$cur_map" | jq -c --arg id "$id" --arg ch "$channel" '. + {($id): {channel:$ch,error:"访问 GitHub API 失败"}}' > "$tmp_map.new" && mv -f "$tmp_map.new" "$tmp_map"
+		fi
+	done
+
+	local final_items now_ts
+	final_items=$(cat "$tmp_map" 2>/dev/null || printf '{}')
+	rm -f "$tmp_map" "$tmp_map.new"
+	now_ts=$(date +%s)
+	jq -n --argjson checked_at "$now_ts" --arg channel "$channel" --argjson items "$final_items" \
+		'{checked_at:$checked_at,channel:$channel,items:$items}' > "$HOT_CACHE_FILE.$$" && mv -f "$HOT_CACHE_FILE.$$" "$HOT_CACHE_FILE"
+
+	cmd_hot_list
+}
+
+hot_rollback_internal() {
+	local id="$1" svc="$2"
+	local bak_dir="${HOT_STATE_DIR}/backups"
+	local bak_tar="${bak_dir}/${id}.tar.gz"
+	local bak_add="${bak_dir}/${id}.added"
+	local bak_meta="${bak_dir}/${id}.bak.json"
+	local st_file="${HOT_STATE_DIR}/${id}.json"
+
+	if [ ! -f "$bak_tar" ] && [ ! -f "$bak_add" ]; then
+		return 1
+	fi
+
+	# 1) Remove newly added files from the rolled-back update (never delete /etc/config/*)
+	if [ -s "$bak_add" ]; then
+		while IFS= read -r rel; do
+			[ -n "$rel" ] || continue
+			case "$rel" in
+				/*|*..*|etc/config/*) continue ;;
+			esac
+			rm -f "${HOT_ROOT}/${rel}" 2>/dev/null || true
+		done < "$bak_add"
+	fi
+
+	# 2) Restore backed-up files
+	if [ -s "$bak_tar" ]; then
+		tar -xzf "$bak_tar" -C "${HOT_ROOT:-/}" || return 1
+	fi
+
+	# 3) Restore previous state or remove state file if reverting to firmware-baked version
+	local prev_src="" prev_ver=""
+	if [ -s "$bak_meta" ]; then
+		prev_src=$(jq -r '.source // "firmware"' "$bak_meta" 2>/dev/null || printf 'firmware')
+		prev_ver=$(jq -r '.version // ""' "$bak_meta" 2>/dev/null || true)
+		if [ "$prev_src" = "hot" ] && [ -n "$prev_ver" ]; then
+			jq -n --arg id "$id" --arg version "$prev_ver" --arg ref "$(jq -r '.ref // ""' "$bak_meta" 2>/dev/null)" \
+				--argjson updated_at "$(date +%s)" \
+				'{id:$id,version:$version,ref:$ref,updated_at:$updated_at}' > "$st_file.tmp" && mv -f "$st_file.tmp" "$st_file"
+		else
+			rm -f "$st_file"
+		fi
+	else
+		rm -f "$st_file"
+	fi
+
+	rm -f "$bak_tar" "$bak_add" "$bak_meta"
+	hot_reload_runtime "$svc"
+	printf '%s' "$prev_ver"
+	return 0
+}
+
+hot_acquire_lock() {
+	if ! mkdir -p "${LOCK%/*}" 2>/dev/null; then
+		jq -n '{ok:false,error:"无法创建锁目录"}'
+		return 1
+	fi
+	exec 9>"$LOCK"
+	if ! flock -n 9; then
+		jq -n '{ok:false,error:"当前已有升级或热更新任务正在执行，请稍候"}'
+		return 1
+	fi
+	return 0
+}
+
+cmd_hot_apply() (
+	local id="" want_ref="" channel="release"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--ref) shift; want_ref="${1:-}" ;;
+			--channel) shift; channel="${1:-release}" ;;
+			-*) ;;
+			*) [ -n "$id" ] || id="$1" ;;
+		esac
+		shift
+	done
+
+	if ! hot_valid_id "$id"; then
+		jq -n '{ok:false,error:"非法或不支持的插件标识"}'
+		exit 1
+	fi
+	if [ -n "$want_ref" ] && ! hot_valid_ref "$want_ref"; then
+		jq -n '{ok:false,error:"目标版本标签格式无效"}'
+		exit 1
+	fi
+
+	local meta pkg name repo subdir probe svc desc
+	meta=$(hot_plugin_meta "$id")
+	pkg=$(printf '%s' "$meta" | cut -d'|' -f2)
+	name=$(printf '%s' "$meta" | cut -d'|' -f3)
+	repo=$(printf '%s' "$meta" | cut -d'|' -f4)
+	subdir=$(printf '%s' "$meta" | cut -d'|' -f5)
+	probe=$(printf '%s' "$meta" | cut -d'|' -f6)
+	svc=$(printf '%s' "$meta" | cut -d'|' -f7)
+
+	hot_acquire_lock || exit 1
+
+	local ref="$want_ref" target_ver="$want_ref"
+	if [ -z "$ref" ]; then
+		local rmeta
+		if ! rmeta=$(hot_fetch_remote_meta "$repo" "$channel"); then
+			jq -n --arg n "$name" '{ok:false,error:("获取 " + $n + " 远程版本信息失败，请检查网络")}'
+			exit 1
+		fi
+		ref=$(printf '%s' "$rmeta" | jq -r '.ref // ""')
+		target_ver=$(printf '%s' "$rmeta" | jq -r '.version // ""')
+	elif [ "$ref" = "main" ]; then
+		local mmeta
+		if mmeta=$(hot_fetch_remote_meta "$repo" main); then
+			target_ver=$(printf '%s' "$mmeta" | jq -r '.version // "main"')
+		fi
+	fi
+
+	if [ -z "$ref" ] || ! hot_valid_ref "$ref"; then
+		jq -n '{ok:false,error:"未能解析有效的远程版本标签"}'
+		exit 1
+	fi
+
+	local tmpdir
+	tmpdir=$(mktemp -d /tmp/zwrt-hot.XXXXXX) || { jq -n '{ok:false,error:"无法创建临时工作目录"}'; exit 1; }
+	trap 'rm -rf "$tmpdir"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+
+	local archive="$tmpdir/pkg.tar.gz"
+	if ! hot_download_archive "$repo" "$ref" "$archive"; then
+		jq -n --arg n "$name" --arg r "$ref" '{ok:false,error:("下载 " + $n + " (" + $r + ") 归档失败（镜像与直连均失败）")}'
+		exit 1
+	fi
+
+	# 1) Archive integrity & path-traversal safety check
+	if ! tar -tzf "$archive" > "$tmpdir/entries.txt" 2>/dev/null || [ ! -s "$tmpdir/entries.txt" ]; then
+		jq -n '{ok:false,error:"归档包损坏或不是有效的 tar.gz"}'
+		exit 1
+	fi
+	if grep -qE '(^/|(^|/)\.\.(/|$))' "$tmpdir/entries.txt"; then
+		jq -n '{ok:false,error:"安全校验拒绝：归档包包含非法路径穿越"}'
+		exit 1
+	fi
+
+	mkdir -p "$tmpdir/src"
+	if ! tar -xzf "$archive" -C "$tmpdir/src" 2>/dev/null; then
+		jq -n '{ok:false,error:"解压归档包失败"}'
+		exit 1
+	fi
+
+	local top_dir
+	top_dir=$(find "$tmpdir/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+	local pkg_root="$top_dir"
+	[ "$subdir" = "." ] || pkg_root="${top_dir}/${subdir}"
+
+	# 2) Verify Makefile package identity matches target plugin
+	if [ ! -f "$pkg_root/Makefile" ] || ! grep -q "^PKG_NAME:=${pkg}$" "$pkg_root/Makefile"; then
+		jq -n --arg p "$pkg" '{ok:false,error:("安全校验拒绝：归档包 Makefile 与目标包 " + $p + " 不匹配")}'
+		exit 1
+	fi
+	local mk_ver
+	mk_ver=$(sed -n 's/^PKG_VERSION:=//p' "$pkg_root/Makefile" | head -n 1 | tr -d '\r')
+	if [ -z "$target_ver" ] && [ -n "$mk_ver" ]; then
+		target_ver="v${mk_ver}"
+	fi
+
+	# 3) Build explicit source -> destination mapping (relative to HOT_ROOT)
+	local map_file="$tmpdir/filemap.tsv"
+	: > "$map_file"
+
+	if [ -d "$pkg_root/htdocs" ]; then
+		find "$pkg_root/htdocs" -type f | while IFS= read -r f; do
+			local rel="${f#${pkg_root}/htdocs/}"
+			printf '%s\twww/%s\n' "$f" "$rel" >> "$map_file"
+		done
+	fi
+	if [ -d "$pkg_root/ucode" ]; then
+		find "$pkg_root/ucode" -type f | while IFS= read -r f; do
+			local rel="${f#${pkg_root}/ucode/}"
+			printf '%s\tusr/share/ucode/luci/%s\n' "$f" "$rel" >> "$map_file"
+		done
+	fi
+	if [ -d "$pkg_root/root" ]; then
+		find "$pkg_root/root" -type f | while IFS= read -r f; do
+			local rel="${f#${pkg_root}/root/}"
+			# Never overwrite existing user config under /etc/config/*
+			if hot_is_protected_config "$rel" && [ -e "${HOT_ROOT}/${rel}" ]; then
+				continue
+			fi
+			printf '%s\t%s\n' "$f" "$rel" >> "$map_file"
+		done
+	fi
+
+	if [ ! -s "$map_file" ]; then
+		jq -n '{ok:false,error:"归档包中未发现任何可安装文件"}'
+		exit 1
+	fi
+
+	# 4) Pre-flight syntax verification on every staged JSON and /bin/sh script
+	local bad_file=""
+	while IFS="$(printf '\t')" read -r src dst_rel; do
+		case "$dst_rel" in
+			*.json)
+				if ! jq empty "$src" >/dev/null 2>&1; then
+					bad_file="JSON 语法校验失败: ${dst_rel}"
+					break
+				fi
+				;;
+			*.sh|usr/sbin/*|usr/bin/*|etc/init.d/*|etc/uci-defaults/*)
+				local shebang
+				shebang=$(head -n 1 "$src" 2>/dev/null | tr -d '\r')
+				case "$shebang" in
+					'#!/bin/sh'*|'#!/usr/bin/env sh'*)
+						if ! sh -n "$src" >/dev/null 2>&1; then
+							bad_file="Shell 语法校验失败: ${dst_rel}"
+							break
+						fi
+						;;
+				esac
+				;;
+		esac
+	done < "$map_file"
+
+	if [ -n "$bad_file" ]; then
+		jq -n --arg err "$bad_file" '{ok:false,error:$err}'
+		exit 1
+	fi
+
+	# 5) Create rollback backup snapshot BEFORE touching any live file
+	local bak_dir="${HOT_STATE_DIR}/backups"
+	mkdir -p "$bak_dir" || { jq -n '{ok:false,error:"无法创建热更新备份目录"}'; exit 1; }
+
+	local prev_ver prev_src="firmware" prev_ref=""
+	prev_ver=$(hot_detect_pkg_version "$id" "$pkg")
+	if [ -s "${HOT_STATE_DIR}/${id}.json" ]; then
+		prev_src="hot"
+		prev_ref=$(jq -r '.ref // ""' "${HOT_STATE_DIR}/${id}.json" 2>/dev/null || true)
+	fi
+
+	local exist_list="$tmpdir/exist.list" added_list="$tmpdir/added.list"
+	: > "$exist_list"
+	: > "$added_list"
+	while IFS="$(printf '\t')" read -r src dst_rel; do
+		if [ -e "${HOT_ROOT}/${dst_rel}" ] || [ -L "${HOT_ROOT}/${dst_rel}" ]; then
+			printf '%s\n' "$dst_rel" >> "$exist_list"
+		else
+			printf '%s\n' "$dst_rel" >> "$added_list"
+		fi
+	done < "$map_file"
+
+	local bak_tar="${bak_dir}/${id}.tar.gz"
+	local bak_add="${bak_dir}/${id}.added"
+	local bak_meta="${bak_dir}/${id}.bak.json"
+	rm -f "$bak_tar.tmp" "$bak_add.tmp"
+	if [ -s "$exist_list" ]; then
+		if ! tar -czf "$bak_tar.tmp" -C "${HOT_ROOT:-/}" -T "$exist_list" 2>/dev/null; then
+			rm -f "$bak_tar.tmp"
+			jq -n '{ok:false,error:"创建旧版回滚备份失败，已中止热更新"}'
+			exit 1
+		fi
+		mv -f "$bak_tar.tmp" "$bak_tar"
+	else
+		rm -f "$bak_tar"
+	fi
+	cp "$added_list" "$bak_add.tmp" && mv -f "$bak_add.tmp" "$bak_add"
+	jq -n --arg version "$prev_ver" --arg source "$prev_src" --arg ref "$prev_ref" --argjson saved_at "$(date +%s)" \
+		'{version:$version,source:$source,ref:$ref,saved_at:$saved_at}' > "$bak_meta.tmp" && mv -f "$bak_meta.tmp" "$bak_meta"
+
+	# 6) Atomic per-file replacement (temp + mv -f so active scripts/ucode never corrupt in-place)
+	local count=0 apply_err=0
+	while IFS="$(printf '\t')" read -r src dst_rel; do
+		local dst="${HOT_ROOT}/${dst_rel}"
+		local dst_dir="${dst%/*}"
+		local mode
+		mode=$(hot_target_mode "$dst_rel" "$src")
+		if ! mkdir -p "$dst_dir" 2>/dev/null; then
+			apply_err=1
+			break
+		fi
+		if cp "$src" "${dst}.hotnew.$$" 2>/dev/null && chmod "$mode" "${dst}.hotnew.$$" 2>/dev/null && mv -f "${dst}.hotnew.$$" "$dst" 2>/dev/null; then
+			count=$((count + 1))
+		else
+			rm -f "${dst}.hotnew.$$" 2>/dev/null || true
+			apply_err=1
+			break
+		fi
+	done < "$map_file"
+
+	if [ "$apply_err" -ne 0 ]; then
+		hot_rollback_internal "$id" "$svc" >/dev/null 2>&1 || true
+		jq -n '{ok:false,error:"写入文件失败，已自动回滚至更新前备份"}'
+		exit 1
+	fi
+
+	# Ensure compatibility symlink for zwrt-ota
+	if [ "$id" = "zwrt-ota" ] && [ -e "${HOT_ROOT}/usr/sbin/zwrt-ota" ]; then
+		ln -sf zwrt-ota "${HOT_ROOT}/usr/sbin/ap3000m-ota" 2>/dev/null || true
+	fi
+	# Ensure theme wallpapers directory exists
+	if [ "$id" = "zwrt" ]; then
+		mkdir -p "${HOT_ROOT}/www/luci-static/zwrt/wallpapers" 2>/dev/null || true
+	fi
+
+	# Persist hot-update state
+	local now_ts
+	now_ts=$(date +%s)
+	jq -n --arg id "$id" --arg pkg "$pkg" --arg version "$target_ver" --arg ref "$ref" \
+		--arg backup_version "$prev_ver" --argjson files "$count" --argjson updated_at "$now_ts" \
+		'{id:$id,pkg:$pkg,version:$version,ref:$ref,backup_version:$backup_version,files:$files,updated_at:$updated_at}' \
+		> "${HOT_STATE_DIR}/${id}.json.tmp" && mv -f "${HOT_STATE_DIR}/${id}.json.tmp" "${HOT_STATE_DIR}/${id}.json"
+
+	hot_reload_runtime "$svc"
+
+	jq -n --argjson ok true --arg id "$id" --arg pkg "$pkg" --arg name "$name" \
+		--arg version "$target_ver" --arg ref "$ref" --arg prev_version "$prev_ver" \
+		--argjson files_updated "$count" --argjson has_backup true \
+		--arg message "${name} 已热更新至 ${target_ver}（替换 ${count} 个文件，免重启生效）" \
+		'{ok:$ok,id:$id,pkg:$pkg,name:$name,version:$version,ref:$ref,prev_version:$prev_version,
+		  files_updated:$files_updated,has_backup:$has_backup,reloaded:true,message:$message}'
+)
+
+cmd_hot_rollback() (
+	local id="${1:-}"
+	if ! hot_valid_id "$id"; then
+		jq -n '{ok:false,error:"非法或不支持的插件标识"}'
+		exit 1
+	fi
+
+	local meta name svc
+	meta=$(hot_plugin_meta "$id")
+	name=$(printf '%s' "$meta" | cut -d'|' -f3)
+	svc=$(printf '%s' "$meta" | cut -d'|' -f7)
+
+	hot_acquire_lock || exit 1
+
+	local restored
+	if ! restored=$(hot_rollback_internal "$id" "$svc"); then
+		jq -n --arg n "$name" '{ok:false,error:($n + " 没有可用的热更新旧版备份")}'
+		exit 1
+	fi
+
+	jq -n --argjson ok true --arg id "$id" --arg name "$name" --arg restored_version "$restored" \
+		--arg message "${name} 已回滚至 ${restored:-固件原版}（免重启生效）" \
+		'{ok:$ok,id:$id,name:$name,restored_version:$restored_version,reloaded:true,message:$message}'
+)
+
 usage() {
 	cat <<'EOF'
 用法: zwrt-ota <命令> [参数]
@@ -1356,6 +2039,12 @@ usage() {
   preflight [--tag <TAG>] [--mode custom|full|wipe]
                                  执行刷前七项安全预检（工具链/锁/镜像/空间/内存/策略/脚本）
   scan-plugins                   扫描已安装插件、配置文件路径与占用体积（JSON）
+  hot-list                       查看 ZWRT 5 大纯脚本插件当前版本、热更状态与回滚备份（JSON）
+  hot-check [--id <ID>] [--channel release|main]
+                                 联网检查 ZWRT 插件最新 Release 或 main 分支更新（JSON）
+  hot-apply <ID> [--ref <TAG|main>] [--channel release|main]
+                                 免刷机热更新指定 ZWRT 插件（语法预检 + 自动备份 + 清缓存重载）
+  hot-rollback <ID>              一键回滚指定 ZWRT 插件至热更新前的版本
   script-check [FILE]            对更新后自动执行脚本做 sh -n 语法与高危命令检查
   script-dryrun [FILE]           在隔离沙箱中模拟运行更新后脚本（拦截变更命令）
   status                         当前机型 / 更新渠道 / 当前版本 / 待验证升级 / 本地镜像
@@ -1396,6 +2085,10 @@ main() {
 		self-update)   cmd_self_update "$@" ;;
 		ui-status)     cmd_ui_status ;;
 		scan-plugins)  cmd_scan_plugins ;;
+		hot-list)      cmd_hot_list ;;
+		hot-check)     cmd_hot_check "$@" ;;
+		hot-apply)     cmd_hot_apply "$@" ;;
+		hot-rollback)  cmd_hot_rollback "$@" ;;
 		script-check)  cmd_script_check "$@" ;;
 		script-dryrun) cmd_script_dryrun "$@" ;;
 		preflight)     cmd_preflight "$@" ;;

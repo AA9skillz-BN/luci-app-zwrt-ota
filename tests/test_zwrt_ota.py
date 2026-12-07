@@ -56,7 +56,11 @@ class PackageContractTests(unittest.TestCase):
         acl = json.loads((REPO / "root/usr/share/rpcd/acl.d/luci-app-zwrt-ota.json").read_text(encoding="utf-8"))
         entry = acl["luci-app-zwrt-ota"]
         self.assertIn("status", entry["read"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("hot_list", entry["read"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("hot_check", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("set_source", entry["write"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("hot_apply", entry["write"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("hot_rollback", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("zwrt_ota", entry["write"]["uci"])
 
         makefile = (REPO / "Makefile").read_text(encoding="utf-8")
@@ -416,6 +420,198 @@ cmd_ui_status
         self.assertIn("auto_check", data)
         self.assertIn("asset_match", data)
 
+    def _build_plugin_tarball(self, out_path: Path, top_dir: str, files: dict, extra_entry=None):
+        import io
+        import tarfile
+
+        with tarfile.open(out_path, "w:gz") as tf:
+            for rel, content in files.items():
+                raw = content.encode("utf-8") if isinstance(content, str) else content
+                info = tarfile.TarInfo(name=f"{top_dir}/{rel}")
+                info.size = len(raw)
+                info.mode = 0o755 if (rel.startswith("root/usr/bin/") or rel.startswith("root/usr/sbin/") or rel.startswith("root/etc/uci-defaults/")) else 0o644
+                tf.addfile(info, io.BytesIO(raw))
+            if extra_entry:
+                name, raw = extra_entry
+                info = tarfile.TarInfo(name=name)
+                info.size = len(raw)
+                tf.addfile(info, io.BytesIO(raw))
+
+    def test_hot_update_list_check_apply_config_protection_and_rollback(self):
+        sr = self.root / "sysroot"
+        # Seed v1.0.0 installed zwrt-dash + user config + opkg metadata + cache file
+        for rel, body in {
+            "www/luci-static/resources/view/zwrt-dash/overview.js": "// v1.0.0\n",
+            "usr/share/rpcd/ucode/zwrt-dash.uc": "version: '1.0.0'\n",
+            "etc/config/zwrt_dash": "config alias 'my_user'\n\toption name 'KEEP_ME'\n",
+            "usr/lib/opkg/info/luci-app-zwrt-dash.control": "Package: luci-app-zwrt-dash\nVersion: 1.0.0-1\n",
+            "tmp/luci-indexcache": "stale\n",
+        }.items():
+            fp = sr / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(body, encoding="utf-8")
+
+        tar_v2 = self.root / "dash-v2.tar.gz"
+        self._build_plugin_tarball(
+            tar_v2,
+            "luci-app-zwrt-dash-2.0.0",
+            {
+                "Makefile": "PKG_NAME:=luci-app-zwrt-dash\nPKG_VERSION:=2.0.0\n",
+                "htdocs/luci-static/resources/view/zwrt-dash/overview.js": "// v2.0.0\n",
+                "htdocs/luci-static/resources/zwrt_dash/fmt.js": "// new module v2\n",
+                "root/usr/share/rpcd/ucode/zwrt-dash.uc": "version: '2.0.0'\n",
+                "root/usr/share/luci/menu.d/luci-app-zwrt-dash.json": '{"admin/status/dashboard":{"title":"ZWRT"}}\n',
+                "root/etc/config/zwrt_dash": "config prefs 'ui'\n\toption unit 'default_should_not_overwrite'\n",
+                "root/etc/uci-defaults/95-zwrt-dash": "#!/bin/sh\nexit 0\n",
+            },
+        )
+
+        # Also test theme ucode/ template mapping
+        (sr / "www/luci-static/zwrt").mkdir(parents=True, exist_ok=True)
+        (sr / "www/luci-static/zwrt/cascade.css").write_text("/* v1 */\n", encoding="utf-8")
+        tar_theme = self.root / "theme-v111.tar.gz"
+        self._build_plugin_tarball(
+            tar_theme,
+            "luci-theme-zwrt-1.1.1",
+            {
+                "Makefile": "PKG_NAME:=luci-theme-zwrt\nPKG_VERSION:=1.1.1\n",
+                "htdocs/luci-static/zwrt/cascade.css": "/* v1.1.1 */\n",
+                "ucode/template/themes/zwrt/header.ut": "<!-- v1.1.1 -->\n",
+            },
+        )
+
+        res = self.shell(
+            f'''
+command -v flock >/dev/null 2>&1 || flock() {{ return 0; }}
+HOT_ROOT="{sr.as_posix()}"
+HOT_STATE_DIR="$HOT_ROOT/etc/zwrt-ota-hotplug"
+HOT_CACHE_FILE="$TASK_TMP/hot-check.json"
+curl() {{
+    local dest="" url=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -o) shift; dest="$1" ;;
+            http*) url="$1" ;;
+        esac
+        shift
+    done
+    case "$url" in
+        *api.github.com/repos/AA9skillz-BN/luci-app-zwrt-dash/releases/latest)
+            printf '{{"tag_name":"v2.0.0","published_at":"2026-12-07T00:00:00Z","name":"v2.0.0 release"}}\n'
+            return 0 ;;
+        *api.github.com/repos/AA9skillz-BN/luci-theme-zwrt/releases/latest)
+            printf '{{"tag_name":"v1.1.1","published_at":"2026-12-07T00:00:00Z","name":"v1.1.1 release"}}\n'
+            return 0 ;;
+        *api.github.com/*)
+            printf '{{"tag_name":"v1.0.0","published_at":"2026-12-06T00:00:00Z","name":"v1.0.0"}}\n'
+            return 0 ;;
+        *luci-app-zwrt-dash*v2.0.0.tar.gz)
+            cp "{tar_v2.as_posix()}" "$dest"
+            return 0 ;;
+        *luci-theme-zwrt*v1.1.1.tar.gz)
+            cp "{tar_theme.as_posix()}" "$dest"
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}}
+
+L0=$(cmd_hot_list)
+printf '%s\n' "$L0" > "$TASK_TMP/l0.json"
+C1=$(cmd_hot_check --channel release)
+printf '%s\n' "$C1" > "$TASK_TMP/c1.json"
+A1=$(cmd_hot_apply zwrt-dash --ref v2.0.0)
+printf '%s\n' "$A1" > "$TASK_TMP/a1.json"
+L1=$(cmd_hot_list)
+printf '%s\n' "$L1" > "$TASK_TMP/l1.json"
+AT=$(cmd_hot_apply zwrt --ref v1.1.1)
+printf '%s\n' "$AT" > "$TASK_TMP/at.json"
+RB=$(cmd_hot_rollback zwrt-dash)
+printf '%s\n' "$RB" > "$TASK_TMP/rb.json"
+L2=$(cmd_hot_list)
+printf '%s\n' "$L2" > "$TASK_TMP/l2.json"
+''',
+            API_JSON="[]",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        l0 = json.loads((self.root / "l0.json").read_text(encoding="utf-8"))
+        d0 = {p["id"]: p for p in l0["plugins"]}["zwrt-dash"]
+        self.assertTrue(d0["installed"])
+        self.assertEqual(d0["local_version"], "v1.0.0")
+        self.assertEqual(d0["local_source"], "firmware")
+
+        c1 = json.loads((self.root / "c1.json").read_text(encoding="utf-8"))
+        dc1 = {p["id"]: p for p in c1["plugins"]}["zwrt-dash"]
+        self.assertTrue(dc1["has_update"])
+        self.assertEqual(dc1["remote_version"], "v2.0.0")
+
+        a1 = json.loads((self.root / "a1.json").read_text(encoding="utf-8"))
+        self.assertTrue(a1["ok"])
+        self.assertEqual(a1["version"], "v2.0.0")
+        self.assertTrue(a1["has_backup"])
+
+        l1 = json.loads((self.root / "l1.json").read_text(encoding="utf-8"))
+        d1 = {p["id"]: p for p in l1["plugins"]}["zwrt-dash"]
+        self.assertEqual(d1["local_version"], "v2.0.0")
+        self.assertEqual(d1["local_source"], "hot")
+        self.assertFalse(d1["has_update"])
+        self.assertTrue(d1["has_backup"])
+
+        # Theme ucode/ mapping verified
+        at = json.loads((self.root / "at.json").read_text(encoding="utf-8"))
+        self.assertTrue(at["ok"])
+        self.assertEqual((sr / "usr/share/ucode/luci/template/themes/zwrt/header.ut").read_text(encoding="utf-8"), "<!-- v1.1.1 -->\n")
+
+        # Rollback restored v1.0.0, removed added fmt.js, and NEVER touched user /etc/config/zwrt_dash
+        rb = json.loads((self.root / "rb.json").read_text(encoding="utf-8"))
+        self.assertTrue(rb["ok"])
+        self.assertEqual(rb["restored_version"], "v1.0.0")
+        self.assertEqual((sr / "www/luci-static/resources/view/zwrt-dash/overview.js").read_text(encoding="utf-8"), "// v1.0.0\n")
+        self.assertFalse((sr / "www/luci-static/resources/zwrt_dash/fmt.js").exists())
+        self.assertIn("KEEP_ME", (sr / "etc/config/zwrt_dash").read_text(encoding="utf-8"))
+        self.assertFalse((sr / "tmp/luci-indexcache").exists())
+
+    def test_hot_update_rejects_traversal_wrong_pkg_bad_json_and_bad_sh(self):
+        sr = self.root / "sysroot_sec"
+        (sr / "www/luci-static/resources/view/zwrt-dash").mkdir(parents=True, exist_ok=True)
+        orig = sr / "www/luci-static/resources/view/zwrt-dash/overview.js"
+        orig.write_text("// untouched\n", encoding="utf-8")
+
+        cases = [
+            ("traversal", {"Makefile": "PKG_NAME:=luci-app-zwrt-dash\n"}, ("../evil.txt", b"pwn"), "路径穿越"),
+            ("wrong_pkg", {"Makefile": "PKG_NAME:=luci-app-other\n", "htdocs/luci-static/resources/view/zwrt-dash/overview.js": "// bad"}, None, "Makefile"),
+            ("bad_json", {"Makefile": "PKG_NAME:=luci-app-zwrt-dash\n", "root/usr/share/luci/menu.d/luci-app-zwrt-dash.json": "{broken"}, None, "JSON"),
+            ("bad_sh", {"Makefile": "PKG_NAME:=luci-app-zwrt-dash\n", "root/etc/uci-defaults/95-zwrt-dash": "#!/bin/sh\nif then\n"}, None, "Shell"),
+        ]
+
+        for label, files, extra, expect_err in cases:
+            with self.subTest(case=label):
+                tb = self.root / f"{label}.tar.gz"
+                self._build_plugin_tarball(tb, "pkg-top", files, extra_entry=extra)
+                res = self.shell(
+                    f'''
+command -v flock >/dev/null 2>&1 || flock() {{ return 0; }}
+HOT_ROOT="{sr.as_posix()}"
+HOT_STATE_DIR="$HOT_ROOT/etc/zwrt-ota-hotplug"
+curl() {{
+    local dest=""
+    while [ "$#" -gt 0 ]; do
+        [ "$1" = "-o" ] && {{ shift; dest="$1"; }}
+        shift
+    done
+    cp "{tb.as_posix()}" "$dest"
+    return 0
+}}
+cmd_hot_apply zwrt-dash --ref v9.9.9
+''',
+                    API_JSON="[]",
+                )
+                self.assertNotEqual(res.returncode, 0)
+                parsed = json.loads(res.stdout)
+                self.assertFalse(parsed["ok"])
+                self.assertIn(expect_err, parsed["error"], f"{label}: {parsed}")
+                self.assertEqual(orig.read_text(encoding="utf-8"), "// untouched\n")
+
     def test_uci_defaults_migration_is_idempotent_and_cleans_legacy_cron(self):
         script_src = (REPO / "root/etc/uci-defaults/99-zwrt-ota").read_text(encoding="utf-8")
         # Redirect filesystem paths into temp root
@@ -539,6 +735,18 @@ output = '{"ok":true,"can_proceed":true,"blocked_count":0,"warn_count":0,"checks
 assert(api.preflight.call({ args: { tag: 'ZWRT-test', mode: 'custom' } }).can_proceed == true);
 assert(api.preflight.call({ args: { tag: 'bad;tag', mode: 'custom' } }).error != null);
 
+output = '{"ok":true,"checked_at":0,"channel":"release","updates_count":1,"plugins":[]}';
+assert(api.hot_list.call().ok == true);
+assert(api.hot_check.call({ args: { id: '', channel: 'release' } }).ok == true);
+assert(api.hot_check.call({ args: { id: 'bad;id', channel: 'release' } }).ok == false);
+assert(api.hot_check.call({ args: { id: '', channel: 'bad;ch' } }).ok == false);
+output = '{"ok":true,"id":"zwrt-dash","version":"v2.0.0"}';
+assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2.0.0', channel: 'release' } }).ok == true);
+assert(api.hot_apply.call({ args: { id: 'zwrt-dash;id', ref: 'v2.0.0', channel: 'release' } }).ok == false);
+assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2;id', channel: 'release' } }).ok == false);
+assert(api.hot_rollback.call({ args: { id: 'zwrt-dash' } }).ok == true);
+assert(api.hot_rollback.call({ args: { id: 'bad' } }).ok == false);
+
 is_enabled = '0';
 let count = length(calls);
 assert(api.upgrade.call(req).error != null);
@@ -546,6 +754,9 @@ assert(api.download.call(req).error != null);
 assert(api.check.call().error != null);
 assert(api.set_source.call({ args: { repo: 'a/b', tag_prefix: '', asset_match: '' } }).error != null);
 assert(api.save_keep.call({ args: { mode: 'custom', items: ['fm350'] } }).error != null);
+assert(api.hot_check.call({ args: { id: '', channel: 'release' } }).ok == false);
+assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2.0.0', channel: 'release' } }).ok == false);
+assert(api.hot_rollback.call({ args: { id: 'zwrt-dash' } }).ok == false);
 assert(length(calls) == count);
 
 is_enabled = '1';
