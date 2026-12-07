@@ -550,6 +550,7 @@ printf '%s\n' "$L2" > "$TASK_TMP/l2.json"
         self.assertTrue(a1["ok"])
         self.assertEqual(a1["version"], "v2.0.0")
         self.assertTrue(a1["has_backup"])
+        self.assertTrue(a1["rpcd_changed"])
 
         l1 = json.loads((self.root / "l1.json").read_text(encoding="utf-8"))
         d1 = {p["id"]: p for p in l1["plugins"]}["zwrt-dash"]
@@ -558,9 +559,10 @@ printf '%s\n' "$L2" > "$TASK_TMP/l2.json"
         self.assertFalse(d1["has_update"])
         self.assertTrue(d1["has_backup"])
 
-        # Theme ucode/ mapping verified
+        # Theme ucode/ mapping verified (and frontend-only update does NOT trigger rpcd reload)
         at = json.loads((self.root / "at.json").read_text(encoding="utf-8"))
         self.assertTrue(at["ok"])
+        self.assertFalse(at["rpcd_changed"])
         self.assertEqual((sr / "usr/share/ucode/luci/template/themes/zwrt/header.ut").read_text(encoding="utf-8"), "<!-- v1.1.1 -->\n")
 
         # Rollback restored v1.0.0, removed added fmt.js, and NEVER touched user /etc/config/zwrt_dash

@@ -1568,8 +1568,37 @@ hot_is_protected_config() {
 	esac
 }
 
+hot_file_changed() {
+	local a="$1" b="$2"
+	[ -f "$b" ] || return 0
+	if command -v cmp >/dev/null 2>&1; then
+		! cmp -s "$a" "$b"
+		return $?
+	fi
+	[ "$(sha256sum "$a" 2>/dev/null | awk '{print $1}')" != "$(sha256sum "$b" 2>/dev/null | awk '{print $1}')" ]
+}
+
+hot_uhttpd_healthy() {
+	local port="" sport=""
+	if command -v uci >/dev/null 2>&1; then
+		port=$(uci -q get uhttpd.main.listen_http 2>/dev/null | tr ' ' '\n' | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+		sport=$(uci -q get uhttpd.main.listen_https 2>/dev/null | tr ' ' '\n' | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+	fi
+	if ! command -v curl >/dev/null 2>&1; then
+		return 0
+	fi
+	if [ -n "$port" ]; then
+		curl -sS -o /dev/null --connect-timeout 2 --max-time 3 "http://127.0.0.1:${port}/" >/dev/null 2>&1
+		return $?
+	elif [ -n "$sport" ]; then
+		curl -ksS -o /dev/null --connect-timeout 2 --max-time 3 "https://127.0.0.1:${sport}/" >/dev/null 2>&1
+		return $?
+	fi
+	curl -sS -o /dev/null --connect-timeout 2 --max-time 3 "http://127.0.0.1/" >/dev/null 2>&1
+}
+
 hot_reload_runtime() {
-	local svc="$1" delay="${2:-2}"
+	local svc="$1" delay="${2:-2}" reload_rpcd="${3:-1}"
 	rm -f "${HOT_ROOT}/tmp/luci-indexcache" "${HOT_ROOT}/tmp/luci-indexcache."* 2>/dev/null || true
 	rm -rf "${HOT_ROOT}/tmp/luci-modulecache" 2>/dev/null || true
 	# Only reload host init services when operating on real root filesystem
@@ -1577,9 +1606,26 @@ hot_reload_runtime() {
 	if [ "$svc" = "zwrt-fancontrol" ] && [ -x /etc/init.d/zwrt-fancontrol ]; then
 		(sleep "$delay"; /etc/init.d/zwrt-fancontrol restart >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
 	fi
-	if [ -x /etc/init.d/rpcd ]; then
-		# Defer rpcd reload so browser poll receives completed status cleanly first
-		(sleep "$delay"; /etc/init.d/rpcd reload >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
+	if [ "$reload_rpcd" = "1" ] && [ -x /etc/init.d/rpcd ]; then
+		# Defer rpcd reload so browser poll receives completed status cleanly first.
+		# Guard against upstream uhttpd-mod-ubus + rpcd SIGHUP deadlock: if uhttpd
+		# blocks in synchronous ubus poll (do_sys_poll), auto-restart uhttpd while
+		# preserving rpcd login sessions so LuCI never becomes unreachable.
+		(
+			sleep "$delay"
+			/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+			if [ -x /etc/init.d/uhttpd ] && pidof uhttpd >/dev/null 2>&1; then
+				sleep 1
+				if ! hot_uhttpd_healthy; then
+					/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
+				else
+					sleep 2
+					if ! hot_uhttpd_healthy; then
+						/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
+					fi
+				fi
+			fi
+		) </dev/null >/dev/null 2>&1 9>&- &
 	fi
 }
 
@@ -1760,6 +1806,13 @@ hot_rollback_internal() {
 		return 1
 	fi
 
+	local rpcd_ch=0
+	if [ -s "$bak_add" ] && grep -q '^usr/share/rpcd/' "$bak_add" 2>/dev/null; then
+		rpcd_ch=1
+	elif [ -s "$bak_tar" ] && tar -tzf "$bak_tar" 2>/dev/null | grep -q '^usr/share/rpcd/'; then
+		rpcd_ch=1
+	fi
+
 	# 1) Remove newly added files from the rolled-back update (never delete /etc/config/*)
 	if [ -s "$bak_add" ]; then
 		while IFS= read -r rel; do
@@ -1793,7 +1846,7 @@ hot_rollback_internal() {
 	fi
 
 	rm -f "$bak_tar" "$bak_add" "$bak_meta"
-	hot_reload_runtime "$svc"
+	hot_reload_runtime "$svc" 2 "$rpcd_ch"
 	printf '%s' "$prev_ver"
 	return 0
 }
@@ -1861,7 +1914,9 @@ cmd_hot_apply() (
 				[ "$id" = "zwrt" ] || [ "$id" = "zwrt-ota" ] && need_rel=true
 				msg=$(printf '%s' "$out" | jq -r '.message // "热更新完成"' 2>/dev/null)
 				hot_write_operation "apply" "completed" "$id" "$name" 1 1 "$msg" "$need_rel" "$(printf '%s' "$out" | jq -c '[.]' 2>/dev/null || printf '[]')" 0
-				hot_reload_runtime "$svc" 2
+				local rpcd_ch
+				rpcd_ch=$(printf '%s' "$out" | jq -r 'if .rpcd_changed == true then "1" else "0" end' 2>/dev/null || printf '1')
+				hot_reload_runtime "$svc" 2 "$rpcd_ch"
 			else
 				msg=$(printf '%s' "$out" | jq -r '.error // "热更新执行失败"' 2>/dev/null)
 				hot_write_operation "apply" "failed" "$id" "$name" 0 1 "${name} 热更新失败：${msg}" false "$(printf '%s' "$out" | jq -c '[.]' 2>/dev/null || printf '[]')" 0
@@ -2039,7 +2094,7 @@ cmd_hot_apply() (
 		'{version:$version,source:$source,ref:$ref,saved_at:$saved_at}' > "$bak_meta.tmp" && mv -f "$bak_meta.tmp" "$bak_meta"
 
 	# 6) Atomic per-file replacement (temp + mv -f so active scripts/ucode never corrupt in-place)
-	local count=0 apply_err=0
+	local count=0 apply_err=0 rpcd_changed=0
 	while IFS="$(printf '\t')" read -r src dst_rel; do
 		local dst="${HOT_ROOT}/${dst_rel}"
 		local dst_dir="${dst%/*}"
@@ -2049,6 +2104,13 @@ cmd_hot_apply() (
 			apply_err=1
 			break
 		fi
+		case "$dst_rel" in
+			usr/share/rpcd/*)
+				if hot_file_changed "$src" "$dst"; then
+					rpcd_changed=1
+				fi
+				;;
+		esac
 		if cp "$src" "${dst}.hotnew.$$" 2>/dev/null && chmod "$mode" "${dst}.hotnew.$$" 2>/dev/null && mv -f "${dst}.hotnew.$$" "$dst" 2>/dev/null; then
 			count=$((count + 1))
 		else
@@ -2082,15 +2144,16 @@ cmd_hot_apply() (
 		> "${HOT_STATE_DIR}/${id}.json.tmp" && mv -f "${HOT_STATE_DIR}/${id}.json.tmp" "${HOT_STATE_DIR}/${id}.json"
 
 	if [ "$no_reload" = "0" ]; then
-		hot_reload_runtime "$svc" 2
+		hot_reload_runtime "$svc" 2 "$rpcd_changed"
 	fi
 
 	jq -n --argjson ok true --arg id "$id" --arg pkg "$pkg" --arg name "$name" \
 		--arg version "$target_ver" --arg ref "$ref" --arg prev_version "$prev_ver" \
 		--argjson files_updated "$count" --argjson has_backup true \
+		--argjson rpcd_changed "$( [ "$rpcd_changed" = "1" ] && echo true || echo false )" \
 		--arg message "${name} 已热更新至 ${target_ver}（替换 ${count} 个文件，免重启生效）" \
 		'{ok:$ok,id:$id,pkg:$pkg,name:$name,version:$version,ref:$ref,prev_version:$prev_version,
-		  files_updated:$files_updated,has_backup:$has_backup,reloaded:true,message:$message}'
+		  files_updated:$files_updated,has_backup:$has_backup,rpcd_changed:$rpcd_changed,reloaded:true,message:$message}'
 )
 
 cmd_hot_apply_all() (
@@ -2126,7 +2189,7 @@ cmd_hot_apply_all() (
 	hot_acquire_lock || exit 1
 
 	run_batch() {
-		local done_cnt=0 ok_cnt=0 fail_names="" results='[]' need_rel=false need_fan=0
+		local done_cnt=0 ok_cnt=0 fail_names="" results='[]' need_rel=false need_fan=0 need_rpcd=0
 		local cur meta cname out rc ok_flag err_txt
 		for cur in $id_list; do
 			meta=$(hot_plugin_meta "$cur")
@@ -2142,6 +2205,7 @@ cmd_hot_apply_all() (
 				ok_cnt=$((ok_cnt + 1))
 				[ "$cur" = "zwrt" ] || [ "$cur" = "zwrt-ota" ] && need_rel=true
 				[ "$cur" = "zwrt-fancontrol" ] && need_fan=1
+				[ "$(printf '%s' "$out" | jq -r '.rpcd_changed // false' 2>/dev/null)" = "true" ] && need_rpcd=1
 				results=$(printf '%s' "$results" | jq -c --argjson item "$out" '. + [$item]' 2>/dev/null || printf '%s' "$results")
 			else
 				err_txt=$(printf '%s' "$out" | jq -r '.error // "未知错误"' 2>/dev/null || printf '未知错误')
@@ -2160,7 +2224,7 @@ cmd_hot_apply_all() (
 		fi
 
 		if [ "$ok_cnt" -gt 0 ]; then
-			hot_reload_runtime "$( [ "$need_fan" = "1" ] && echo zwrt-fancontrol || echo rpcd )" 2
+			hot_reload_runtime "$( [ "$need_fan" = "1" ] && echo zwrt-fancontrol || echo rpcd )" 2 "$need_rpcd"
 		fi
 	}
 
