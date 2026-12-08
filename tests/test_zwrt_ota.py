@@ -93,6 +93,8 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("luci.zwrt_ota", js_text)
         self.assertIn("view/zwrt-ota/overview.css", js_text)
         self.assertIn("zwrt_v=", js_text)
+        self.assertIn("zwrt.ota.snapshot.v1", js_text)
+        self.assertIn("typeof sessionStorage", js_text)
         self.assertNotIn("confirm(", js_text)
         for text in (js_text, css_text):
             self.assertNotIn("#333", text)
@@ -692,6 +694,7 @@ function readfile(p) {
 function writefile(p, v) { files[p] = '' + v; return length('' + v); }
 function unlink(p) { delete files[p]; return true; }
 function chmod(p, m) { return true; }
+function stat(p) { return { mtime: 100 }; }
 function cursor() {
     return {
         get: function(c, s, k) {
@@ -742,7 +745,23 @@ assert(api.preflight.call({ args: { tag: 'ZWRT-test', mode: 'custom' } }).can_pr
 assert(api.preflight.call({ args: { tag: 'bad;tag', mode: 'custom' } }).error != null);
 
 output = '{"ok":true,"checked_at":0,"channel":"release","updates_count":1,"plugins":[]}';
+let before_hl = length(calls);
 assert(api.hot_list.call().ok == true);
+assert(length(calls) == before_hl + 1);
+/* Second hot_list hits cache without spawning zwrt-ota */
+assert(api.hot_list.call().ok == true);
+assert(length(calls) == before_hl + 1);
+/* plugins scan caches and invalidates on save_keep */
+output = '[{"id":"fm350","installed":true,"selected":true}]';
+let before_pl = length(calls);
+assert(length(api.plugins.call().plugins) == 1);
+assert(length(calls) == before_pl + 1);
+assert(length(api.plugins.call().plugins) == 1);
+assert(length(calls) == before_pl + 1);
+assert(api.save_keep.call({ args: { mode: 'custom', items: ['fm350'] } }).ok == true);
+assert(length(api.plugins.call().plugins) == 1);
+assert(length(calls) == before_pl + 2);
+output = '{"ok":true,"checked_at":0,"channel":"release","updates_count":1,"plugins":[]}';
 assert(api.hot_check.call({ args: { id: '', channel: 'release' } }).ok == true);
 assert(api.hot_check.call({ args: { id: 'bad;id', channel: 'release' } }).ok == false);
 assert(api.hot_check.call({ args: { id: '', channel: 'bad;ch' } }).ok == false);

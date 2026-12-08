@@ -125,7 +125,41 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
-var OTA_ASSET_VER = '1.1.3';
+var OTA_ASSET_VER = '1.1.4';
+var OTA_CACHE_KEY = 'zwrt.ota.snapshot.v1';
+var OTA_CACHE_TTL_MS = 180000;
+
+function readOtaCache() {
+	if (typeof sessionStorage === 'undefined')
+		return null;
+	try {
+		var raw = sessionStorage.getItem(OTA_CACHE_KEY);
+		if (!raw) return null;
+		var obj = JSON.parse(raw);
+		if (!obj || !obj.ts || (Date.now() - obj.ts) > OTA_CACHE_TTL_MS || !obj.st)
+			return null;
+		return obj;
+	} catch (e) {
+		return null;
+	}
+}
+
+function writeOtaCache(patch) {
+	if (typeof sessionStorage === 'undefined' || !patch)
+		return;
+	try {
+		var prev = readOtaCache() || {};
+		var next = {
+			ts: Date.now(),
+			st: patch.st !== undefined ? patch.st : (prev.st || null),
+			plugins: patch.plugins !== undefined ? patch.plugins : (prev.plugins || null),
+			script: patch.script !== undefined ? patch.script : (prev.script || null),
+			hot: patch.hot !== undefined ? patch.hot : (prev.hot || null)
+		};
+		if (next.st)
+			sessionStorage.setItem(OTA_CACHE_KEY, JSON.stringify(next));
+	} catch (e) {}
+}
 
 var HOT_PLUGIN_ICONS = {
 	'zwrt-dash': '◫',
@@ -1393,24 +1427,56 @@ function buildHotUpdateSection(initialHot) {
 				pageDisabled = next;
 				render();
 			}
+		},
+		updateData: function(fresh) {
+			if (!fresh || !Array.isArray(fresh.plugins))
+				return;
+			data = fresh;
+			channel = (data.channel === 'main') ? 'main' : 'release';
+			if (data.operation && data.operation.state === 'running') {
+				applyOperationSnapshot(data.operation);
+				startHotPoll();
+			}
+			render();
 		}
 	};
 }
 
 return view.extend({
 	load: function() {
+		var cached = readOtaCache();
+		if (cached && cached.st) {
+			return Promise.resolve([
+				cached.st,
+				cached.plugins || { plugins: [] },
+				cached.script || { enabled: false, content: '', last_log: '' },
+				cached.hot || { ok: true, checked_at: 0, channel: 'release', updates_count: 0, plugins: [] },
+				true
+			]);
+		}
+		/* 首次冷进入仅等待轻量状态与脚本元数据，插件扫描与热更新列表异步回填，避免首屏卡顿 */
 		return Promise.all([
 			callStatus(),
-			callPlugins().catch(function() { return { plugins: [] }; }),
-			callScriptGet().catch(function() { return { enabled: false, content: '', last_log: '' }; }),
-			callHotList().catch(function() { return { ok: true, checked_at: 0, channel: 'release', updates_count: 0, plugins: [] }; })
-		]);
+			callScriptGet().catch(function() { return { enabled: false, content: '', last_log: '' }; })
+		]).then(function(res) {
+			writeOtaCache({ st: res[0], script: res[1] });
+			return [
+				res[0],
+				{ plugins: [] },
+				res[1],
+				{ ok: true, checked_at: 0, channel: 'release', updates_count: 0, plugins: [] },
+				false,
+				true
+			];
+		});
 	},
 
 	render: function(loaded) {
 		loadStylesheet();
 
 		var st = (loaded && loaded[0]) || {};
+		var fromCache = !!(loaded && loaded[4]);
+		var needDeferred = !!(loaded && loaded[5]);
 		var state = {
 			plugins: (loaded && loaded[1] && loaded[1].plugins) || [],
 			script: (loaded && loaded[2]) || { enabled: false, content: '', last_log: '' },
@@ -1741,6 +1807,34 @@ return view.extend({
 
 		backup.renderPluginGrid();
 		applyStatus(st);
+
+		/* 后台异步刷新：SWR 缓存秒开后无缝校准状态，冷进入后异步填充插件与热更新清单 */
+		if (fromCache) {
+			callStatus().then(function(s) {
+				if (s) {
+					writeOtaCache({ st: s });
+					applyStatus(s);
+				}
+			}).catch(function() {});
+			callScriptGet().then(function(sc) {
+				if (sc) writeOtaCache({ script: sc });
+			}).catch(function() {});
+		}
+		if (fromCache || needDeferred) {
+			callHotList().then(function(hl) {
+				if (hl && Array.isArray(hl.plugins)) {
+					writeOtaCache({ hot: hl });
+					hotUpdate.updateData(hl);
+				}
+			}).catch(function() {});
+			callPlugins().then(function(pl) {
+				if (pl && Array.isArray(pl.plugins)) {
+					state.plugins = pl.plugins;
+					writeOtaCache({ plugins: pl });
+					backup.renderPluginGrid();
+				}
+			}).catch(function() {});
+		}
 
 		return E('div', { 'class': 'ota-page' }, [
 			hero.card,

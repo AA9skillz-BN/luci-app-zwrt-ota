@@ -1,6 +1,6 @@
 'use strict';
 
-import { popen, readfile, writefile, unlink, chmod } from 'fs';
+import { popen, readfile, writefile, unlink, chmod, stat } from 'fs';
 import { cursor } from 'uci';
 
 const CLI = '/usr/sbin/zwrt-ota';
@@ -8,6 +8,10 @@ const CONF_PKG = 'zwrt_ota';
 const POST_SCRIPT = '/etc/zwrt-ota-post.sh';
 const POST_LOG = '/etc/zwrt-ota-post.log';
 const CACHE_FILE = '/tmp/zwrt-ota-check.json';
+const PLUGINS_CACHE_FILE = '/tmp/zwrt-ota-plugins-cache.json';
+const HOTLIST_CACHE_FILE = '/tmp/zwrt-ota-hotlist-cache.json';
+const PLUGINS_CACHE_TTL = 120;
+const HOTLIST_CACHE_TTL = 30;
 const MAX_SCRIPT_BYTES = 32768;
 
 function run(args) {
@@ -73,6 +77,55 @@ function parse_json(s, fallback) {
 	}
 }
 
+function path_mtime(p) {
+	try {
+		let st = stat(p);
+		return st ? (st.mtime ?? 0) : 0;
+	}
+	catch (e) {
+		return 0;
+	}
+}
+
+function plugins_cache_sig() {
+	return '' + path_mtime('/etc/config')
+		+ ':' + path_mtime('/etc/config/zwrt_ota')
+		+ ':' + path_mtime('/usr/lib/opkg/status')
+		+ ':' + path_mtime('/etc/apk/world');
+}
+
+function hotlist_cache_sig() {
+	return '' + path_mtime('/tmp/zwrt-ota-hot-op.json')
+		+ ':' + path_mtime('/tmp/zwrt-ota-hot-check.json')
+		+ ':' + path_mtime('/etc/zwrt-ota-hotplug')
+		+ ':' + path_mtime('/usr/lib/opkg/status');
+}
+
+function read_json_cache(file, ttl, sig) {
+	let raw = readfile(file);
+	if (!raw)
+		return null;
+	let obj = parse_json(raw, null);
+	if (!obj || type(obj) != 'object' || obj.sig != sig || obj.ts == null)
+		return null;
+	let age = time() - int(obj.ts);
+	if (age < 0 || age > ttl)
+		return null;
+	return obj.data ?? null;
+}
+
+function write_json_cache(file, sig, data) {
+	try {
+		writefile(file, sprintf('%J', { ts: time(), sig: sig, data: data }));
+	}
+	catch (e) {}
+}
+
+function invalidate_read_caches() {
+	unlink(PLUGINS_CACHE_FILE);
+	unlink(HOTLIST_CACHE_FILE);
+}
+
 function current_version() {
 	let t = readfile('/etc/zwrt-build.tag');
 	if (!t)
@@ -126,9 +179,14 @@ return {
 
 		plugins: {
 			call: function() {
+				let sig = plugins_cache_sig();
+				let cached = read_json_cache(PLUGINS_CACHE_FILE, PLUGINS_CACHE_TTL, sig);
+				if (type(cached) == 'array')
+					return { plugins: cached };
 				let list = parse_json(run('scan-plugins').output, null);
 				if (!list)
 					return { error: '无法扫描已安装插件列表', plugins: [] };
+				write_json_cache(PLUGINS_CACHE_FILE, sig, list);
 				return { plugins: list };
 			}
 		},
@@ -218,6 +276,7 @@ return {
 					c.set(CONF_PKG, 'main', 'keep_mode', 'custom');
 				}
 				c.commit(CONF_PKG);
+				invalidate_read_caches();
 				return { ok: true };
 			}
 		},
@@ -271,6 +330,7 @@ return {
 				if (length(clean) > 0)
 					c.set(CONF_PKG, 'main', 'keep_item', clean);
 				c.commit(CONF_PKG);
+				invalidate_read_caches();
 				return { ok: true, mode: mode, count: length(clean) };
 			}
 		},
@@ -336,10 +396,16 @@ return {
 
 		hot_list: {
 			call: function() {
+				let sig = hotlist_cache_sig();
+				let cached = read_json_cache(HOTLIST_CACHE_FILE, HOTLIST_CACHE_TTL, sig);
+				if (cached && type(cached) == 'object')
+					return cached;
 				let r = run('hot-list');
 				let parsed = parse_json(r.output, null);
 				if (!parsed)
 					return { ok: false, error: trim(r.output) || '无法读取 ZWRT 插件状态', plugins: [] };
+				if (!(parsed.operation && parsed.operation.state == 'running'))
+					write_json_cache(HOTLIST_CACHE_FILE, sig, parsed);
 				return parsed;
 			}
 		},
@@ -355,6 +421,7 @@ return {
 					return { ok: false, error: '未知插件标识' };
 				if (!valid_hot_channel(ch))
 					return { ok: false, error: '非法渠道参数' };
+				unlink(HOTLIST_CACHE_FILE);
 				let args = 'hot-check' + (id ? ' --id ' + id : '') + (ch ? ' --channel ' + ch : '');
 				let r = run(args);
 				let parsed = parse_json(r.output, null);
@@ -378,6 +445,7 @@ return {
 					return { ok: false, error: '目标版本标签格式无效' };
 				if (!valid_hot_channel(ch))
 					return { ok: false, error: '非法渠道参数' };
+				invalidate_read_caches();
 				let args = 'hot-apply --background ' + id + (ref ? ' --ref ' + ref : '') + (ch ? ' --channel ' + ch : '');
 				let r = run(args);
 				let parsed = parse_json(r.output, null);
@@ -407,6 +475,7 @@ return {
 						push(clean, tok);
 					}
 				}
+				invalidate_read_caches();
 				let ids_arg = length(clean) > 0 ? (' --ids ' + join(',', clean)) : '';
 				let args = 'hot-apply-all --background' + (ch ? ' --channel ' + ch : '') + ids_arg;
 				let r = run(args);
@@ -425,6 +494,7 @@ return {
 				let id = req.args.id ?? '';
 				if (!valid_hot_id(id))
 					return { ok: false, error: '非法或不支持的插件标识' };
+				invalidate_read_caches();
 				let r = run('hot-rollback --background ' + id);
 				let parsed = parse_json(r.output, null);
 				if (!parsed)
