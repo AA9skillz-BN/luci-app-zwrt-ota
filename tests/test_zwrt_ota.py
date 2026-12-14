@@ -816,6 +816,9 @@ print('zwrt-ota rpc verified\\n');
         css = (REPO / "htdocs/luci-static/resources/view/zwrt-ota/overview.css").read_text(encoding="utf-8")
         self.assertIn('html[data-density="compact"]', css)
         self.assertIn(".ota-notes-body", css)
+        self.assertIn(".ota-nav-bar", css)
+        self.assertIn(".ota-summary-strip", css)
+        self.assertIn("switchMainTab", js)
 
 
 if __name__ == "__main__":

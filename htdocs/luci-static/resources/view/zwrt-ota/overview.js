@@ -125,7 +125,7 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
-var OTA_ASSET_VER = '1.2.0';
+var OTA_ASSET_VER = '1.3.0';
 var OTA_CACHE_KEY = 'zwrt.ota.snapshot.v1';
 var OTA_CACHE_TTL_MS = 180000;
 
@@ -318,7 +318,7 @@ function buildHeroSection() {
 	var btnWipe = E('button', { 'class': 'ota-btn ota-btn-danger', 'type': 'button', 'style': 'display:none' }, '清空配置升级');
 	var btnRunPreflight = E('button', { 'class': 'ota-btn', 'type': 'button' }, '刷前检查');
 
-	var card = E('div', { 'class': 'ota-card ota-hero' }, [
+	var card = E('div', { 'class': 'ota-hero' }, [
 		E('div', { 'class': 'ota-hero-left' }, [
 			orb,
 			E('div', { 'class': 'ota-hero-text' }, [
@@ -356,12 +356,12 @@ function buildVersionSection() {
 	var newFull = E('div', { 'class': 'ota-ver-full' }, '—');
 	var newMeta = E('div', { 'class': 'ota-meta-row' }, '');
 
-	var card = E('div', { 'class': 'ota-card' }, [
+	var card = E('div', { 'class': 'ota-compare-wrap' }, [
 		E('div', { 'class': 'ota-compare' }, [
 			E('div', { 'class': 'ota-ver-card' }, [
 				E('div', { 'class': 'ota-ver-head' }, [
 					E('span', {}, '当前运行版本'),
-					E('span', { 'class': 'ota-pill' }, '本机')
+					E('span', { 'class': 'ota-ver-tag' }, '本机')
 				]),
 				curShort,
 				curFull,
@@ -415,7 +415,7 @@ function buildPipelineSection() {
 		s.dot.textContent = mode === 'done' ? '✓' : (mode === 'err' ? '!' : s.num);
 	}
 
-	var card = E('div', { 'class': 'ota-card' }, [
+	var card = E('div', { 'class': 'ota-card ota-pipeline-card', 'style': 'display:none' }, [
 		E('div', { 'class': 'ota-steps' }, steps.map(function(s) { return s.el; })),
 		E('div', { 'class': 'ota-prog-head' }, [ progLabel, progPct ]),
 		E('div', { 'class': 'ota-prog-track' }, [ barFill ]),
@@ -609,19 +609,19 @@ function buildCustomBackupSection(state, callbacks) {
 
 	function makePluginCard(item) {
 		var cb = E('input', { 'type': 'checkbox', 'checked': item.selected ? 'checked' : null });
-		var card = E('label', { 'class': 'ota-plugin-item' + (item.selected ? ' is-checked' : '') }, [
+		var paths = item.paths || [];
+		var card = E('label', {
+			'class': 'ota-plugin-item' + (item.selected ? ' is-checked' : ''),
+			'title': paths.length ? ('保留路径：\n' + paths.join('\n')) : ''
+		}, [
 			cb,
 			E('div', { 'class': 'ota-plugin-body' }, [
 				E('div', { 'class': 'ota-plugin-top' }, [
 					E('span', { 'class': 'ota-plugin-name' }, item.name || item.id),
-					E('span', { 'class': 'ota-pill ' + (item.installed ? 'is-ok' : '') },
-						item.installed ? ('已装 · ' + kbHuman(item.size_kb)) : '未安装')
+					E('span', { 'class': 'ota-plugin-meta' + (item.installed ? ' is-ok' : '') },
+						item.installed ? (kbHuman(item.size_kb) + (paths.length ? ' · ' + paths.length + ' 项路径' : '')) : '未安装')
 				]),
-				E('div', { 'class': 'ota-plugin-desc' }, item.desc || ''),
-				E('div', { 'class': 'ota-path-list' },
-					(item.paths || []).map(function(p) {
-						return E('span', { 'class': 'ota-path-tag' }, p);
-					}))
+				E('div', { 'class': 'ota-plugin-desc' }, item.desc || '')
 			])
 		]);
 		cb.addEventListener('change', function() {
@@ -961,6 +961,11 @@ function updatePipelineView(pipeline, st, latest, flags) {
 
 	if (flags.customMsgErr)
 		pipeline.setStepState(st.downloading ? 1 : (flags.ready ? 3 : 2), 'err');
+
+	var showPipe = !!(flags.running || flags.ready || flags.customMsgErr ||
+		(latest && latest.update) ||
+		(pipeline.inlinePfWrap && pipeline.inlinePfWrap.style.display !== 'none'));
+	pipeline.card.style.display = showPipe ? '' : 'none';
 	return pct;
 }
 
@@ -1032,7 +1037,7 @@ function updateHeroBanner(hero, st, latest, flags, pct, prefix) {
 	hero.btnRunPreflight.disabled = flags.disabled || flags.running;
 }
 
-function buildHotUpdateSection(initialHot) {
+function buildHotUpdateSection(initialHot, onCountChange) {
 	var data = (initialHot && Array.isArray(initialHot.plugins))
 		? initialHot
 		: { ok: true, checked_at: 0, channel: 'release', updates_count: 0, plugins: [], operation: null };
@@ -1335,6 +1340,9 @@ function buildHotUpdateSection(initialHot) {
 			btnApplyAll.style.display = 'none';
 		}
 
+		if (typeof onCountChange === 'function')
+			onCountChange(updatable.length, data.checked_at > 0);
+
 		grid.innerHTML = '';
 		list.forEach(function(p) {
 			var isThisBusy = busyId === p.id;
@@ -1601,11 +1609,28 @@ return view.extend({
 		var hero = buildHeroSection();
 		var version = buildVersionSection();
 		var pipeline = buildPipelineSection();
-		var hotUpdate = buildHotUpdateSection(loaded && loaded[3]);
+		var summaryKeepVal = E('strong', {}, modeLabel(state.keepMode));
+		var summaryImgVal = E('strong', {}, '0 个');
+		var summaryHotVal = E('strong', {}, '免重启热更');
+		var tabHotBadge = E('span', { 'class': 'ota-tab-badge', 'style': 'display:none' }, '');
+
+		var hotUpdate = buildHotUpdateSection(loaded && loaded[3], function(cnt, checked) {
+			if (cnt > 0) {
+				tabHotBadge.textContent = String(cnt);
+				tabHotBadge.style.display = '';
+				summaryHotVal.textContent = cnt + ' 个可更新';
+				summaryHotVal.className = 'is-accent';
+			} else {
+				tabHotBadge.style.display = 'none';
+				summaryHotVal.textContent = checked ? '全部最新' : '免重启热更';
+				summaryHotVal.className = '';
+			}
+		});
 		var bottom = buildBottomSection(st);
 		var backup = buildCustomBackupSection(state, {
 			onModeUpdated: function(mode) {
 				hero.btnKeep.textContent = mode === 'full' ? '立即升级（整份配置）' : '立即升级（按已选保留）';
+				summaryKeepVal.textContent = modeLabel(mode);
 			},
 			onKeepSaved: function(mode) {
 				bottom.chkKeep.checked = mode !== 'wipe';
@@ -1665,6 +1690,7 @@ return view.extend({
 			var cur = st.current || '';
 			var imgs = (st.images || []).filter(function(t) { return t && t !== cur; });
 			bottom.imgCountPill.textContent = imgs.length + ' 个本地镜像';
+			summaryImgVal.textContent = imgs.length + ' 个';
 			bottom.imgListWrap.innerHTML = '';
 			if (imgs.length === 0) {
 				bottom.imgListWrap.appendChild(E('div', { 'class': 'ota-img-empty' },
@@ -1817,6 +1843,7 @@ return view.extend({
 		}
 
 		hero.btnRunPreflight.addEventListener('click', function() {
+			pipeline.card.style.display = '';
 			pipeline.inlinePfWrap.style.display = '';
 			pipeline.inlinePfWrap.innerHTML = '';
 			pipeline.inlinePfWrap.appendChild(E('div', { 'class': 'ota-banner' }, '正在运行刷前检查…'));
@@ -1947,13 +1974,73 @@ return view.extend({
 			}).catch(function() {});
 		}
 
-		return E('div', { 'class': 'ota-page' }, [
+		/* ---- Clean 3-Tab Shell (Firmware / Hot-Update / Backup & Settings) ---- */
+		var activeTab = 'firmware';
+		var tabBtnFw = E('button', { 'type': 'button', 'class': 'ota-tab-btn is-active', 'role': 'tab', 'aria-selected': 'true' }, '固件升级');
+		var tabBtnHot = E('button', { 'type': 'button', 'class': 'ota-tab-btn', 'role': 'tab', 'aria-selected': 'false' }, [ '组件热更新', tabHotBadge ]);
+		var tabBtnCfg = E('button', { 'type': 'button', 'class': 'ota-tab-btn', 'role': 'tab', 'aria-selected': 'false' }, '备份与设置');
+
+		var fwMainCard = E('div', { 'class': 'ota-card ota-fw-main' }, [
 			hero.card,
-			version.card,
+			version.card
+		]);
+
+		var summaryStrip = E('div', { 'class': 'ota-summary-strip' }, [
+			E('button', { 'type': 'button', 'class': 'ota-sum-item', 'click': function() { switchMainTab('settings'); } }, [
+				E('span', { 'class': 'ota-sum-lbl' }, '保留策略'),
+				summaryKeepVal
+			]),
+			E('button', { 'type': 'button', 'class': 'ota-sum-item', 'click': function() { switchMainTab('settings'); } }, [
+				E('span', { 'class': 'ota-sum-lbl' }, '本地镜像'),
+				summaryImgVal
+			]),
+			E('button', { 'type': 'button', 'class': 'ota-sum-item', 'click': function() { switchMainTab('hot'); } }, [
+				E('span', { 'class': 'ota-sum-lbl' }, '组件热更新'),
+				summaryHotVal
+			])
+		]);
+
+		var paneFw = E('div', { 'class': 'ota-pane' }, [
+			fwMainCard,
 			pipeline.card,
-			hotUpdate.card,
+			summaryStrip
+		]);
+		var paneHot = E('div', { 'class': 'ota-pane', 'style': 'display:none' }, [
+			hotUpdate.card
+		]);
+		var paneCfg = E('div', { 'class': 'ota-pane', 'style': 'display:none' }, [
 			backup.card,
 			bottom.grid
+		]);
+
+		function switchMainTab(id) {
+			activeTab = id;
+			var map = [
+				['firmware', tabBtnFw, paneFw],
+				['hot', tabBtnHot, paneHot],
+				['settings', tabBtnCfg, paneCfg]
+			];
+			map.forEach(function(item) {
+				var on = item[0] === activeTab;
+				item[1].classList.toggle('is-active', on);
+				item[1].setAttribute('aria-selected', on ? 'true' : 'false');
+				item[2].style.display = on ? '' : 'none';
+			});
+		}
+
+		tabBtnFw.addEventListener('click', function() { switchMainTab('firmware'); });
+		tabBtnHot.addEventListener('click', function() { switchMainTab('hot'); });
+		tabBtnCfg.addEventListener('click', function() { switchMainTab('settings'); });
+
+		var navBar = E('div', { 'class': 'ota-nav-bar', 'role': 'tablist', 'aria-label': 'OTA 功能分区' }, [
+			E('div', { 'class': 'ota-nav-tabs' }, [ tabBtnFw, tabBtnHot, tabBtnCfg ])
+		]);
+
+		return E('div', { 'class': 'ota-page' }, [
+			navBar,
+			paneFw,
+			paneHot,
+			paneCfg
 		]);
 	},
 
