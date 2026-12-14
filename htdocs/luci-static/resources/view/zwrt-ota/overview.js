@@ -125,7 +125,7 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
-var OTA_ASSET_VER = '1.1.4';
+var OTA_ASSET_VER = '1.2.0';
 var OTA_CACHE_KEY = 'zwrt.ota.snapshot.v1';
 var OTA_CACHE_TTL_MS = 180000;
 
@@ -1209,6 +1209,105 @@ function buildHotUpdateSection(initialHot) {
 		});
 	}
 
+	function renderInlineMd(text) {
+		var nodes = [];
+		var re = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+		var last = 0, m;
+		while ((m = re.exec(text)) !== null) {
+			if (m.index > last)
+				nodes.push(text.slice(last, m.index));
+			var tok = m[0];
+			if (tok.charAt(0) === '`')
+				nodes.push(E('code', { 'class': 'ota-notes-code' }, tok.slice(1, -1)));
+			else
+				nodes.push(E('strong', {}, tok.slice(2, -2)));
+			last = re.lastIndex;
+		}
+		if (last < text.length)
+			nodes.push(text.slice(last));
+		return nodes;
+	}
+
+	function renderReleaseMarkdown(raw) {
+		var lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
+		var out = [];
+		var listEl = null;
+		function flushList() {
+			if (listEl) {
+				out.push(listEl);
+				listEl = null;
+			}
+		}
+		lines.forEach(function(line) {
+			var trimmed = line.trim();
+			if (!trimmed) {
+				flushList();
+				return;
+			}
+			var hm = trimmed.match(/^#{1,4}\s+(.+)$/);
+			if (hm) {
+				flushList();
+				out.push(E('h5', { 'class': 'ota-notes-h' }, renderInlineMd(hm[1])));
+				return;
+			}
+			var bm = trimmed.match(/^(?:[-*]|\d+\.)\s+(.+)$/);
+			if (bm) {
+				if (!listEl)
+					listEl = E('ul', { 'class': 'ota-notes-ul' }, []);
+				listEl.appendChild(E('li', {}, renderInlineMd(bm[1])));
+				return;
+			}
+			flushList();
+			out.push(E('p', { 'class': 'ota-notes-p' }, renderInlineMd(trimmed)));
+		});
+		flushList();
+		return out.length ? out : [E('p', { 'class': 'ota-notes-p' }, '暂无详细更新日志。')];
+	}
+
+	function openReleaseNotesModal(plugin) {
+		var rawNotes = plugin.notes_full || plugin.notes || '';
+		var metaNodes = [];
+		if (plugin.installed && plugin.local_version)
+			metaNodes.push(E('span', { 'class': 'ota-chip' }, '当前 ' + plugin.local_version));
+		if (plugin.remote_version)
+			metaNodes.push(E('span', { 'class': 'ota-chip is-hot-new' }, '远端 ' + plugin.remote_version));
+		if (plugin.published_at)
+			metaNodes.push(E('span', { 'class': 'ota-notes-date' }, '发布于 ' + String(plugin.published_at).replace('T', ' ').replace('Z', ' UTC')));
+
+		var footBtns = [];
+		if (plugin.html_url && /^https:\/\/github\.com\//.test(plugin.html_url)) {
+			footBtns.push(E('a', {
+				'class': 'ota-btn ota-btn-sm',
+				'href': plugin.html_url,
+				'target': '_blank',
+				'rel': 'noreferrer'
+			}, '在 GitHub 查看'));
+		}
+		footBtns.push(E('button', {
+			'type': 'button',
+			'class': 'ota-btn ota-btn-sm',
+			'click': function() { ui.hideModal(); }
+		}, '关闭'));
+		if (plugin.has_update && !pageDisabled && !(checking || opRunning || !!busyId)) {
+			footBtns.push(E('button', {
+				'type': 'button',
+				'class': 'ota-btn ota-btn-sm ota-btn-primary',
+				'click': function() {
+					ui.hideModal();
+					applyOne(plugin);
+				}
+			}, '立即热更新'));
+		}
+
+		ui.showModal((plugin.name || plugin.id) + ' · 更新日志', [
+			E('div', { 'class': 'ota-notes-modal' }, [
+				E('div', { 'class': 'ota-notes-meta' }, metaNodes),
+				E('div', { 'class': 'ota-notes-body' }, renderReleaseMarkdown(rawNotes)),
+				E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px;margin-top:14px' }, footBtns)
+			])
+		]);
+	}
+
 	function render() {
 		syncChannelButtons();
 		var list = (data && Array.isArray(data.plugins)) ? data.plugins : [];
@@ -1275,6 +1374,15 @@ function buildHotUpdateSection(initialHot) {
 			}
 
 			var actBtns = [];
+			if (p.notes_full || p.notes) {
+				var btnNotes = E('button', {
+					'type': 'button',
+					'class': 'ota-btn ota-btn-sm',
+					'title': '查看该版本的完整更新日志'
+				}, '日志');
+				btnNotes.addEventListener('click', function() { openReleaseNotesModal(p); });
+				actBtns.push(btnNotes);
+			}
 			var btnGo = E('button', {
 				'type': 'button',
 				'class': 'ota-btn ota-btn-sm' + (p.has_update ? ' ota-btn-primary' : ''),
@@ -1300,8 +1408,11 @@ function buildHotUpdateSection(initialHot) {
 			];
 			if (verNodes.length > 0)
 				bodyChildren.push(E('div', { 'class': 'ota-hot-verbox' }, verNodes));
-			if (p.notes)
-				bodyChildren.push(E('div', { 'class': 'ota-hot-notes', 'title': p.notes }, p.notes));
+			if (p.notes) {
+				var notesEl = E('div', { 'class': 'ota-hot-notes is-clickable', 'title': '点击查看完整更新日志' }, p.notes);
+				notesEl.addEventListener('click', function() { openReleaseNotesModal(p); });
+				bodyChildren.push(notesEl);
+			}
 
 			var cardItem = E('div', {
 				'class': 'ota-hot-item' + (p.has_update ? ' is-update' : '') + (!p.installed ? ' is-uninstalled' : '')

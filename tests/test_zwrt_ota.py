@@ -806,6 +806,17 @@ print('zwrt-ota rpc verified\\n');
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("zwrt-ota rpc verified", result.stdout)
 
+    def test_release_notes_and_compact_density_contracts(self):
+        cli = (ROOT / "root/usr/sbin/zwrt-ota").read_text(encoding="utf-8")
+        self.assertIn("notes_full", cli)
+        self.assertIn("html_url", cli)
+        js = (ROOT / "htdocs/luci-static/resources/view/zwrt-ota/overview.js").read_text(encoding="utf-8")
+        self.assertIn("openReleaseNotesModal", js)
+        self.assertIn("renderReleaseMarkdown", js)
+        css = (ROOT / "htdocs/luci-static/resources/view/zwrt-ota/overview.css").read_text(encoding="utf-8")
+        self.assertIn('html[data-density="compact"]', css)
+        self.assertIn(".ota-notes-body", css)
+
 
 if __name__ == "__main__":
     unittest.main()

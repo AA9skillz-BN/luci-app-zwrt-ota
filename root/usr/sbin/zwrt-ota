@@ -1439,35 +1439,41 @@ hot_detect_pkg_version() {
 
 hot_fetch_remote_meta() {
 	local repo="$1" channel="${2:-release}"
-	local url resp tag sha pub notes ref
+	local url resp tag sha pub notes notes_full html_url ref
 
 	if [ "$channel" = "main" ]; then
 		url="https://api.github.com/repos/$repo/commits/main"
 		resp=$(curl -fsSL --connect-timeout 4 --max-time 12 \
-			-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.1' "$url" 2>/dev/null) || return 1
+			-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.2' "$url" 2>/dev/null) || return 1
 		sha=$(printf '%s' "$resp" | jq -r '.sha // empty' 2>/dev/null)
 		[ -n "$sha" ] || return 1
 		pub=$(printf '%s' "$resp" | jq -r '.commit.committer.date // .commit.author.date // ""' 2>/dev/null)
 		notes=$(printf '%s' "$resp" | jq -r '(.commit.message // "") | split("\n")[0]' 2>/dev/null)
+		notes_full=$(printf '%s' "$resp" | jq -r '(.commit.message // "") | .[0:1600]' 2>/dev/null)
+		html_url=$(printf '%s' "$resp" | jq -r '.html_url // ""' 2>/dev/null)
 		tag="main@$(printf '%s' "$sha" | cut -c1-7)"
 		ref="main"
 		jq -cn --arg version "$tag" --arg ref "$ref" --arg sha "$sha" \
-			--arg published_at "$pub" --arg notes "$notes" --arg channel "main" \
-			'{version:$version,ref:$ref,sha:$sha,published_at:$published_at,notes:$notes,channel:$channel}'
+			--arg published_at "$pub" --arg notes "$notes" --arg notes_full "$notes_full" \
+			--arg html_url "$html_url" --arg channel "main" \
+			'{version:$version,ref:$ref,sha:$sha,published_at:$published_at,notes:$notes,notes_full:$notes_full,html_url:$html_url,channel:$channel}'
 		return 0
 	fi
 
 	url="https://api.github.com/repos/$repo/releases/latest"
 	resp=$(curl -fsSL --connect-timeout 4 --max-time 12 \
-		-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.1' "$url" 2>/dev/null)
+		-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.2' "$url" 2>/dev/null)
 	if [ -n "$resp" ]; then
 		tag=$(printf '%s' "$resp" | jq -r 'select(.draft != true) | .tag_name // empty' 2>/dev/null)
 		if [ -n "$tag" ] && hot_valid_ref "$tag"; then
 			pub=$(printf '%s' "$resp" | jq -r '.published_at // .created_at // ""' 2>/dev/null)
 			notes=$(printf '%s' "$resp" | jq -r '(.name // .body // "") | split("\n")[0] | .[0:140]' 2>/dev/null)
+			notes_full=$(printf '%s' "$resp" | jq -r '(.body // .name // "") | .[0:2400]' 2>/dev/null)
+			html_url=$(printf '%s' "$resp" | jq -r '.html_url // ""' 2>/dev/null)
 			jq -cn --arg version "$tag" --arg ref "$tag" --arg sha "" \
-				--arg published_at "$pub" --arg notes "$notes" --arg channel "release" \
-				'{version:$version,ref:$ref,sha:$sha,published_at:$published_at,notes:$notes,channel:$channel}'
+				--arg published_at "$pub" --arg notes "$notes" --arg notes_full "$notes_full" \
+				--arg html_url "$html_url" --arg channel "release" \
+				'{version:$version,ref:$ref,sha:$sha,published_at:$published_at,notes:$notes,notes_full:$notes_full,html_url:$html_url,channel:$channel}'
 			return 0
 		fi
 	fi
@@ -1684,13 +1690,15 @@ hot_build_item_json() {
 		fi
 	fi
 
-	local rem_ver="" rem_ref="" rem_sha="" rem_pub="" rem_notes="" rem_chan="" rem_err="" has_upd=false
+	local rem_ver="" rem_ref="" rem_sha="" rem_pub="" rem_notes="" rem_notes_full="" rem_url="" rem_chan="" rem_err="" has_upd=false
 	if [ -n "$cache_json" ] && [ "$cache_json" != "null" ]; then
 		rem_ver=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].version // ""' 2>/dev/null || true)
 		rem_ref=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].ref // ""' 2>/dev/null || true)
 		rem_sha=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].sha // ""' 2>/dev/null || true)
 		rem_pub=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].published_at // ""' 2>/dev/null || true)
 		rem_notes=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].notes // ""' 2>/dev/null || true)
+		rem_notes_full=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].notes_full // ""' 2>/dev/null || true)
+		rem_url=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].html_url // ""' 2>/dev/null || true)
 		rem_chan=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].channel // ""' 2>/dev/null || true)
 		rem_err=$(printf '%s' "$cache_json" | jq -r --arg id "$id" '.items[$id].error // ""' 2>/dev/null || true)
 	fi
@@ -1714,13 +1722,14 @@ hot_build_item_json() {
 		--arg local_source "$local_src" --argjson updated_at "$updated_at" \
 		--argjson has_backup "$has_backup" --arg backup_version "$backup_ver" \
 		--arg remote_version "$rem_ver" --arg remote_ref "$rem_ref" --arg remote_sha "$rem_sha" \
-		--arg published_at "$rem_pub" --arg notes "$rem_notes" --arg channel "$rem_chan" \
+		--arg published_at "$rem_pub" --arg notes "$rem_notes" --arg notes_full "$rem_notes_full" \
+		--arg html_url "$rem_url" --arg channel "$rem_chan" \
 		--arg error "$rem_err" --argjson has_update "$has_upd" \
 		'{id:$id,pkg:$pkg,name:$name,repo:$repo,desc:$desc,installed:$installed,
 		  local_version:$local_version,local_ref:$local_ref,local_source:$local_source,updated_at:$updated_at,
 		  has_backup:$has_backup,backup_version:$backup_version,
 		  remote_version:$remote_version,remote_ref:$remote_ref,remote_sha:$remote_sha,
-		  published_at:$published_at,notes:$notes,channel:$channel,error:$error,has_update:$has_update}'
+		  published_at:$published_at,notes:$notes,notes_full:$notes_full,html_url:$html_url,channel:$channel,error:$error,has_update:$has_update}'
 }
 
 cmd_hot_list() {
