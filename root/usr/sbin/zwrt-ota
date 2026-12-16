@@ -909,14 +909,18 @@ cmd_check() {
 	LATEST_NAME=$(printf '%s' "$line" | cut -f2)
 	LATEST_SIZE=$(printf '%s' "$line" | cut -f3)
 	LATEST_SHA=$(printf '%s' "$line" | cut -f4)
+	LATEST_NOTES=$(printf '%s' "$json" | jq -r --arg tag "$LATEST_TAG" \
+		'([.[] | select(.tag_name == $tag)] | first // {}) | (.body // .name // "") | .[0:3200]' 2>/dev/null || true)
+	LATEST_PUBLISHED=$(printf '%s' "$json" | jq -r --arg tag "$LATEST_TAG" \
+		'([.[] | select(.tag_name == $tag)] | first // {}) | (.published_at // .created_at // "")' 2>/dev/null || true)
 	CUR=$(current_tag)
 
 	if [ "$CUR" = "$LATEST_TAG" ]; then state="已是最新"; upd=false; else state="可升级"; upd=true; fi
 
 	RESULT=$(jq -n --arg current "$CUR" --arg latest "$LATEST_TAG" --arg asset "$LATEST_NAME" \
 		--arg size "$LATEST_SIZE" --arg sha256 "$LATEST_SHA" --argjson update "$upd" \
-		--arg checked_at "$(date +%s)" \
-		'{current:$current,latest:$latest,asset:$asset,size:($size|tonumber),sha256:$sha256,update:$update,checked_at:($checked_at|tonumber)}') || die "版本元数据无效"
+		--arg checked_at "$(date +%s)" --arg release_notes "$LATEST_NOTES" --arg published_at "$LATEST_PUBLISHED" \
+		'{current:$current,latest:$latest,asset:$asset,size:($size|tonumber),sha256:$sha256,update:$update,checked_at:($checked_at|tonumber),release_notes:$release_notes,published_at:$published_at}') || die "版本元数据无效"
 	printf '%s\n' "$RESULT" > "$CACHE_FILE.$$" && mv -f "$CACHE_FILE.$$" "$CACHE_FILE"
 
 	case "$mode" in
@@ -1196,10 +1200,20 @@ cmd_ui_status() {
 			running|flashing) op='{"state":"failed","detail":"后台任务已中断，请检查日志"}'; dl_tag="" ;;
 		esac
 	fi
-	local km post_en post_has
+	local km post_en post_has tmp_free overlay_free ota_used fast_m
 	km=$(keep_mode)
 	[ "$(post_script_enabled)" = "1" ] && post_en=true || post_en=false
 	[ -s "$POST_SCRIPT_FILE" ] && post_has=true || post_has=false
+	tmp_free=$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')
+	[ -n "$tmp_free" ] || tmp_free=0
+	overlay_free=$(df -Pk /overlay 2>/dev/null | awk 'NR==2 {print $4}')
+	[ -n "$overlay_free" ] || overlay_free=$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')
+	[ -n "$overlay_free" ] || overlay_free=0
+	ota_used=0
+	[ -d "$d" ] && ota_used=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
+	[ -n "$ota_used" ] || ota_used=0
+	fast_m=""
+	[ -s "$HOT_FAST_MIRROR_FILE" ] && fast_m=$(tr -d '\r\n' < "$HOT_FAST_MIRROR_FILE" 2>/dev/null || true)
 	jq -n --arg current "$cur" --arg pending "$pend" --arg last_result "$last" \
 		--arg downloading "$dl_tag" --arg download_size "$dl_size" --arg download_bytes "$dl_bytes" \
 		--arg download_result "$dl_result" --argjson images "$imgs" \
@@ -1211,6 +1225,8 @@ cmd_ui_status() {
 		--argjson enabled "$( [ "$(cfg_or enabled 1)" = 0 ] && echo false || echo true )" \
 		--arg repo "$(repo)" --arg tag_prefix "$(tag_prefix)" --arg asset_match "$am" \
 		--arg device_model "$(device_model)" --arg board_name "$(board_name)" --arg ota_model "$(ota_model)" \
+		--arg tmp_free "$tmp_free" --arg overlay_free "$overlay_free" --arg ota_used "$ota_used" \
+		--arg fast_mirror "$fast_m" \
 		--argjson cached "${cached:-null}" --argjson operation "${op:-null}" \
 		'{current:$current,pending:$pending,last_result:$last_result,downloading:$downloading,
 		  download_size:($download_size|tonumber),download_bytes:($download_bytes|tonumber),download_result:$download_result,
@@ -1219,7 +1235,79 @@ cmd_ui_status() {
 		  use_mirror:$use_mirror,auto_check:$auto_check,enabled:$enabled,
 		  repo:$repo,tag_prefix:$tag_prefix,asset_match:$asset_match,
 		  device_model:$device_model,board_name:$board_name,ota_model:$ota_model,
+		  storage:{tmp_free_kb:($tmp_free|tonumber),overlay_free_kb:($overlay_free|tonumber),ota_used_kb:($ota_used|tonumber)},
+		  fast_mirror:$fast_mirror,
 		  cached:$cached,operation:$operation}'
+}
+
+cmd_delete_image() {
+	local tag="${1:-}" d img meta ota_used
+	if ! valid_tag "$tag"; then
+		jq -n --arg error "镜像标签格式无效" '{ok:false,error:$error}'
+		return 1
+	fi
+	if [ -f "$LOCK" ] && ! (flock -n 9) 9>"$LOCK"; then
+		jq -n --arg error "当前有下载或升级任务正在执行，请稍后再清理镜像" '{ok:false,error:$error}'
+		return 1
+	fi
+	d=$(work_dir)
+	img="$d/$tag.bin"
+	meta="$d/$tag.bin.json"
+	if [ ! -f "$img" ] && [ ! -f "$meta" ]; then
+		jq -n --arg error "本地目录中未找到该镜像：$tag" '{ok:false,error:$error}'
+		return 1
+	fi
+	rm -f "$img" "$meta" "$img.part"
+	ota_used=0
+	[ -d "$d" ] && ota_used=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
+	[ -n "$ota_used" ] || ota_used=0
+	jq -n --arg deleted "$tag" --arg ota_used "$ota_used" \
+		'{ok:true,deleted:$deleted,ota_used_kb:($ota_used|tonumber)}'
+}
+
+cmd_mirror_test() {
+	need_tools
+	local probe_path="https://github.com/robots.txt"
+	local results='[]' best_id="" best_ms=999999
+	local mfile="/tmp/.zwrt-ota-mtest.$$"
+	printf 'direct\n' > "$mfile"
+	mirror_list >> "$mfile" 2>/dev/null || true
+
+	while IFS= read -r m || [ -n "$m" ]; do
+		[ -n "$m" ] || continue
+		local url label out code secs ms ok=false
+		if [ "$m" = "direct" ]; then
+			url="$probe_path"
+			label="GitHub 直连"
+		else
+			url="${m}${probe_path}"
+			label="$m"
+		fi
+		out=$(curl -fsSL --connect-timeout 4 --max-time 6 -o /dev/null -w '%{http_code} %{time_total}' "$url" 2>/dev/null || printf '000 0')
+		code=$(printf '%s' "$out" | awk '{print $1}')
+		secs=$(printf '%s' "$out" | awk '{print $2}')
+		ms=$(awk -v s="${secs:-0}" 'BEGIN{ printf "%d", (s + 0) * 1000 }')
+		case "$code" in
+			2*|3*)
+				ok=true
+				if [ "$ms" -gt 0 ] && [ "$ms" -lt "$best_ms" ]; then
+					best_ms="$ms"
+					best_id="$m"
+				fi
+				;;
+		esac
+		results=$(printf '%s' "$results" | jq --arg id "$m" --arg label "$label" \
+			--argjson ok "$ok" --arg ms "$ms" --arg code "$code" \
+			'. + [{id:$id,label:$label,ok:$ok,latency_ms:($ms|tonumber),http_code:$code}]')
+	done < "$mfile"
+	rm -f "$mfile"
+
+	if [ -n "$best_id" ]; then
+		printf '%s\n' "$best_id" > "$HOT_FAST_MIRROR_FILE" 2>/dev/null || true
+	fi
+	jq -n --arg best "$best_id" --arg best_ms "$( [ -n "$best_id" ] && echo "$best_ms" || echo 0 )" \
+		--argjson results "$results" \
+		'{ok:true,best:$best,best_latency_ms:($best_ms|tonumber),results:$results}'
 }
 
 cmd_status() {
@@ -2365,6 +2453,8 @@ main() {
 		hot-apply)     cmd_hot_apply "$@" ;;
 		hot-apply-all) cmd_hot_apply_all "$@" ;;
 		hot-rollback)  cmd_hot_rollback "$@" ;;
+		delete-image)  cmd_delete_image "$@" ;;
+		mirror-test)   cmd_mirror_test ;;
 		script-check)  cmd_script_check "$@" ;;
 		script-dryrun) cmd_script_dryrun "$@" ;;
 		preflight)     cmd_preflight "$@" ;;

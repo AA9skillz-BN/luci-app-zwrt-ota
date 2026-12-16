@@ -23,6 +23,8 @@ var callHotCheck = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_check', p
 var callHotApply = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_apply', params: [ 'id', 'ref', 'channel' ], expect: {} });
 var callHotApplyAll = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_apply_all', params: [ 'ids', 'channel' ], expect: {} });
 var callHotRollback = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_rollback', params: [ 'id' ], expect: {} });
+var callDeleteImage = rpc.declare({ object: 'luci.zwrt_ota', method: 'delete_image', params: [ 'tag' ], expect: {} });
+var callMirrorTest = rpc.declare({ object: 'luci.zwrt_ota', method: 'mirror_test', expect: {} });
 
 var SCRIPT_TEMPLATES = {
 	openbox_tune: [
@@ -125,7 +127,187 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
-var OTA_ASSET_VER = '1.3.0';
+var OTA_ASSET_VER = '1.4.0';
+
+function downloadLocalBackup() {
+	var sid = (typeof rpc !== 'undefined' && typeof rpc.getSessionID === 'function') ? rpc.getSessionID() : '';
+	var form = document.createElement('form');
+	form.method = 'POST';
+	form.action = '/cgi-bin/cgi-backup';
+	form.style.display = 'none';
+	if (sid) {
+		var inp = document.createElement('input');
+		inp.type = 'hidden';
+		inp.name = 'sessionid';
+		inp.value = sid;
+		form.appendChild(inp);
+	}
+	document.body.appendChild(form);
+	form.submit();
+	setTimeout(function() {
+		try { document.body.removeChild(form); } catch (e) {}
+	}, 1500);
+}
+
+function renderMarkdownNodes(md) {
+	function inlineNodes(str) {
+		var out = [];
+		var re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+		var last = 0;
+		var m;
+		while ((m = re.exec(str)) !== null) {
+			if (m.index > last) out.push(str.slice(last, m.index));
+			var tok = m[0];
+			if (tok.indexOf('**') === 0)
+				out.push(E('strong', {}, tok.slice(2, -2)));
+			else
+				out.push(E('code', { 'class': 'ota-notes-code' }, tok.slice(1, -1)));
+			last = re.lastIndex;
+		}
+		if (last < str.length) out.push(str.slice(last));
+		return out.length ? out : [str];
+	}
+	var lines = String(md || '').replace(/\r/g, '').split('\n');
+	var out = [];
+	var listEl = null;
+	function flushList() {
+		if (listEl) { out.push(listEl); listEl = null; }
+	}
+	lines.forEach(function(line) {
+		var trimmed = line.trim();
+		if (!trimmed) { flushList(); return; }
+		var hm = trimmed.match(/^#{1,4}\s+(.+)$/);
+		if (hm) { flushList(); out.push(E('h5', { 'class': 'ota-notes-h' }, inlineNodes(hm[1]))); return; }
+		var bm = trimmed.match(/^(?:[-*]|\d+\.)\s+(.+)$/);
+		if (bm) {
+			if (!listEl) listEl = E('ul', { 'class': 'ota-notes-ul' }, []);
+			listEl.appendChild(E('li', {}, inlineNodes(bm[1])));
+			return;
+		}
+		flushList();
+		out.push(E('p', { 'class': 'ota-notes-p' }, inlineNodes(trimmed)));
+	});
+	flushList();
+	return out.length ? out : [E('p', { 'class': 'ota-notes-p' }, '暂无详细更新日志。')];
+}
+
+function openFirmwareNotesModal(info, repo, prefix) {
+	if (!info || !info.latest) return;
+	var metaNodes = [
+		E('span', { 'class': 'ota-chip is-hot-new' }, shortTag(info.latest, prefix))
+	];
+	if (info.size) metaNodes.push(E('span', { 'class': 'ota-chip' }, mb(info.size)));
+	if (info.published_at)
+		metaNodes.push(E('span', { 'class': 'ota-notes-date' }, '发布于 ' + String(info.published_at).replace('T', ' ').replace('Z', ' UTC')));
+	var footBtns = [];
+	if (repo) {
+		footBtns.push(E('a', {
+			'class': 'ota-btn ota-btn-sm',
+			'href': 'https://github.com/' + repo + '/releases/tag/' + encodeURIComponent(info.latest),
+			'target': '_blank',
+			'rel': 'noreferrer'
+		}, '在 GitHub 查看'));
+	}
+	footBtns.push(E('button', {
+		'type': 'button',
+		'class': 'ota-btn ota-btn-sm ota-btn-primary',
+		'click': function() { ui.hideModal(); }
+	}, '关闭'));
+	ui.showModal('固件更新日志 · ' + shortTag(info.latest, prefix), [
+		E('div', { 'class': 'ota-notes-modal' }, [
+			E('div', { 'class': 'ota-notes-meta' }, metaNodes),
+			E('div', { 'class': 'ota-notes-body' }, renderMarkdownNodes(info.release_notes || '')),
+			E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px;margin-top:14px' }, footBtns)
+		])
+	]);
+}
+
+function createRebootGuardian() {
+	var active = false;
+	var timer = null;
+	var tickTimer = null;
+	var startedAt = 0;
+	var sawOffline = false;
+	var targetTag = '';
+	var prefix = 'ZWRT-';
+
+	function stop() {
+		active = false;
+		if (timer) { clearInterval(timer); timer = null; }
+		if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+	}
+
+	function start(target, tagPrefix) {
+		if (active) return;
+		active = true;
+		sawOffline = false;
+		startedAt = Date.now();
+		targetTag = target || '';
+		prefix = tagPrefix || 'ZWRT-';
+
+		var ring = E('div', { 'class': 'ota-reboot-ring' }, '⟳');
+		var phaseEl = E('div', { 'class': 'ota-reboot-phase' }, '1 / 3 · 正在写入固件闪存，请勿断电…');
+		var subEl = E('div', { 'class': 'ota-reboot-sub' }, '预计耗时 60–120 秒，路由器重启后本页将自动重连并核验版本');
+		var timerEl = E('div', { 'class': 'ota-reboot-timer' }, '已等待 0 秒');
+		var btnReload = E('button', {
+			'type': 'button',
+			'class': 'ota-btn ota-btn-primary',
+			'style': 'display:none',
+			'click': function() { stop(); window.location.reload(); }
+		}, '立即刷新进入新系统');
+		var btnClose = E('button', {
+			'type': 'button',
+			'class': 'ota-btn',
+			'click': function() { stop(); ui.hideModal(); }
+		}, '后台等待');
+
+		ui.showModal('正在刷写固件并等待设备重启', [
+			E('div', { 'class': 'ota-reboot-box' }, [
+				ring,
+				phaseEl,
+				subEl,
+				timerEl,
+				E('div', { 'class': 'ota-reboot-actions' }, [ btnClose, btnReload ])
+			])
+		]);
+
+		tickTimer = setInterval(function() {
+			var sec = Math.floor((Date.now() - startedAt) / 1000);
+			timerEl.textContent = '已等待 ' + sec + ' 秒' + (sawOffline ? ' · 正在探测路由器上线' : '');
+		}, 1000);
+
+		timer = setInterval(function() {
+			callStatus().then(function(s) {
+				if (!s) return;
+				var opState = s.operation && s.operation.state;
+				if (opState === 'flashing') {
+					phaseEl.textContent = '1 / 3 · 正在写入固件闪存并准备重启…';
+					return;
+				}
+				if (sawOffline || (targetTag && s.current === targetTag)) {
+					stop();
+					var matched = !targetTag || s.current === targetTag;
+					ring.className = 'ota-reboot-ring ' + (matched ? 'is-ok' : 'is-warn');
+					ring.textContent = matched ? '✓' : '!';
+					phaseEl.textContent = matched
+						? ('升级完成 · 当前已运行 ' + shortTag(s.current, prefix))
+						: ('设备已重新上线 · 当前版本 ' + shortTag(s.current, prefix));
+					subEl.textContent = matched
+						? '路由器已恢复连通并核验为目标版本，点击下方按钮刷新进入新系统。'
+						: '路由器已恢复连通，请刷新页面查看详细升级结果。';
+					btnReload.style.display = '';
+					btnClose.textContent = '关闭';
+				}
+			}).catch(function() {
+				sawOffline = true;
+				phaseEl.textContent = '2 / 3 · 设备正在重启，等待网络恢复…';
+				subEl.textContent = '路由器已断开连接进行重启，每 3 秒自动探测上线状态。';
+			});
+		}, 3000);
+	}
+
+	return { start: start, stop: stop, isActive: function() { return active; } };
+}
 var OTA_CACHE_KEY = 'zwrt.ota.snapshot.v1';
 var OTA_CACHE_TTL_MS = 180000;
 
@@ -276,13 +458,21 @@ function openPreflightUpgradeModal(title, subtitle, tag, mode, isDanger) {
 			pfBox,
 			E('div', { 'style': 'font-size:12px;color:var(--text-muted,rgba(127,127,127,.85));margin-bottom:14px' },
 				'刷写期间设备将自动重启，请勿断电或拔电源。'),
-			E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px' }, [
+			E('div', { 'class': 'right', 'style': 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap' }, [
 				E('button', {
 					'class': 'cbi-button',
 					'type': 'button',
-					'click': function() { finish(false); }
-				}, '取消'),
-				btnGo
+					'title': '先下载一份配置压缩包到本机电脑兜底',
+					'click': function() { downloadLocalBackup(); }
+				}, '导出离线备份 (.tar.gz)'),
+				E('div', { 'style': 'display:flex;gap:8px' }, [
+					E('button', {
+						'class': 'cbi-button',
+						'type': 'button',
+						'click': function() { finish(false); }
+					}, '取消'),
+					btnGo
+				])
 			])
 		]);
 
@@ -309,6 +499,7 @@ function buildHeroSection() {
 	var orb = E('div', { 'class': 'ota-orb' }, '⟳');
 	var title = E('h2', { 'class': 'ota-title' }, 'ZWRT 在线固件升级');
 	var devicePill = E('span', { 'class': 'ota-pill', 'style': 'display:none' }, '');
+	var storagePill = E('span', { 'class': 'ota-pill ota-storage-pill', 'style': 'display:none' }, '');
 	var pill = E('span', { 'class': 'ota-pill' }, '等待检查');
 	var sub = E('div', { 'class': 'ota-sub' }, '点击右侧按钮检查 GitHub 正式版固件');
 
@@ -322,7 +513,7 @@ function buildHeroSection() {
 		E('div', { 'class': 'ota-hero-left' }, [
 			orb,
 			E('div', { 'class': 'ota-hero-text' }, [
-				E('div', { 'class': 'ota-title-row' }, [ title, devicePill, pill ]),
+				E('div', { 'class': 'ota-title-row' }, [ title, devicePill, storagePill, pill ]),
 				sub
 			])
 		]),
@@ -336,6 +527,7 @@ function buildHeroSection() {
 		orb: orb,
 		title: title,
 		devicePill: devicePill,
+		storagePill: storagePill,
 		pill: pill,
 		sub: sub,
 		btnCheck: btnCheck,
@@ -841,11 +1033,24 @@ function buildBottomSection(st) {
 		copyText('zwrt-ota preflight', cliCopyBtn, '已复制');
 	});
 
+	var btnExportBackup = E('button', {
+		'class': 'ota-btn ota-btn-sm',
+		'type': 'button',
+		'title': '生成并下载当前系统完整配置压缩包到本机'
+	}, '导出离线备份');
+	btnExportBackup.addEventListener('click', function() { downloadLocalBackup(); });
+
+	var btnMirrorTest = E('button', { 'class': 'ota-btn ota-btn-sm', 'type': 'button' }, '测速优选');
+	var mirrorResultWrap = E('div', { 'class': 'ota-mirror-res', 'style': 'display:none' }, '');
+
 	var grid = E('div', { 'class': 'ota-bottom' }, [
 		E('div', { 'class': 'ota-card' }, [
 			E('div', { 'class': 'ota-sec-head' }, [
 				E('h3', { 'class': 'ota-sec-title' }, '本地镜像与回滚'),
-				imgCountPill
+				E('div', { 'style': 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' }, [
+					imgCountPill,
+					btnExportBackup
+				])
 			]),
 			imgListWrap
 		]),
@@ -866,8 +1071,12 @@ function buildBottomSection(st) {
 					E('div', { 'class': 'ota-pref-title' }, '国内镜像加速下载'),
 					E('div', { 'class': 'ota-pref-desc' }, '镜像仅加速大文件下载；版本号与 SHA-256 始终来自 api.github.com')
 				]),
-				makeToggle(chkMirror)
+				E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-shrink:0' }, [
+					btnMirrorTest,
+					makeToggle(chkMirror)
+				])
 			]),
+			mirrorResultWrap,
 			E('div', { 'class': 'ota-pref-row' }, [
 				E('div', {}, [
 					E('div', { 'class': 'ota-pref-title' }, '每日静默自动检查'),
@@ -890,6 +1099,8 @@ function buildBottomSection(st) {
 		chkKeep: chkKeep,
 		chkMirror: chkMirror,
 		chkAuto: chkAuto,
+		btnMirrorTest: btnMirrorTest,
+		mirrorResultWrap: mirrorResultWrap,
 		sourceSummaryPill: sourceSummaryPill,
 		inpRepo: inpRepo,
 		inpPrefix: inpPrefix,
@@ -900,14 +1111,15 @@ function buildBottomSection(st) {
 	};
 }
 
-function updatePipelineView(pipeline, st, latest, flags) {
+function updatePipelineView(pipeline, st, latest, flags, speedText) {
 	var pct = 0;
 	if (st.downloading) {
 		pct = st.download_size > 0 ? Math.floor(st.download_bytes * 100 / st.download_size) : 0;
 		pct = Math.max(0, Math.min(100, pct));
 		pipeline.barFill.style.width = pct + '%';
 		pipeline.progPct.textContent = pct + '%';
-		pipeline.progLabel.textContent = '下载镜像中（' + mb(st.download_bytes) + ' / ' + mb(st.download_size) + '）';
+		pipeline.progLabel.textContent = '下载镜像中（' + mb(st.download_bytes) + ' / ' + mb(st.download_size) +
+			(speedText ? (' · ' + speedText) : '') + '）';
 		pipeline.setStepState(0, 'done');
 		pipeline.setStepState(1, 'active');
 		pipeline.setStepState(2, '');
@@ -1050,6 +1262,9 @@ function buildHotUpdateSection(initialHot, onCountChange) {
 	var pageDisabled = false;
 
 	var summaryPill = E('span', { 'class': 'ota-pill' }, '免刷机 · 免重启');
+	var filterMode = 'all';
+	var btnFilterAll = E('button', { 'type': 'button', 'class': 'ota-seg-btn is-active' }, '全部');
+	var btnFilterUpd = E('button', { 'type': 'button', 'class': 'ota-seg-btn' }, '可更新');
 	var btnRel = E('button', { 'type': 'button', 'class': 'ota-seg-btn' }, '正式版 Release');
 	var btnMain = E('button', { 'type': 'button', 'class': 'ota-seg-btn' }, '开发主干 main');
 	var btnCheck = E('button', { 'type': 'button', 'class': 'ota-btn ota-btn-sm' }, '检查插件更新');
@@ -1344,7 +1559,13 @@ function buildHotUpdateSection(initialHot, onCountChange) {
 			onCountChange(updatable.length, data.checked_at > 0);
 
 		grid.innerHTML = '';
-		list.forEach(function(p) {
+		var shownList = (filterMode === 'updatable')
+			? list.filter(function(p) { return p.installed && p.has_update; })
+			: list;
+		if (shownList.length === 0 && filterMode === 'updatable') {
+			grid.appendChild(E('div', { 'class': 'ota-img-empty' }, '当前没有待更新的插件（可切换至「全部」查看全部 5 个组件）'));
+		}
+		shownList.forEach(function(p) {
 			var isThisBusy = busyId === p.id;
 			var stPill;
 			if (!p.installed) {
@@ -1469,6 +1690,18 @@ function buildHotUpdateSection(initialHot, onCountChange) {
 		});
 	}
 
+	btnFilterAll.addEventListener('click', function() {
+		filterMode = 'all';
+		btnFilterAll.classList.add('is-active');
+		btnFilterUpd.classList.remove('is-active');
+		render();
+	});
+	btnFilterUpd.addEventListener('click', function() {
+		filterMode = 'updatable';
+		btnFilterUpd.classList.add('is-active');
+		btnFilterAll.classList.remove('is-active');
+		render();
+	});
 	btnRel.addEventListener('click', function() {
 		if (channel === 'release') return;
 		channel = 'release';
@@ -1522,6 +1755,7 @@ function buildHotUpdateSection(initialHot, onCountChange) {
 				summaryPill
 			]),
 			E('div', { 'class': 'ota-hot-head-ctrl' }, [
+				E('div', { 'class': 'ota-seg' }, [ btnFilterAll, btnFilterUpd ]),
 				E('div', { 'class': 'ota-seg' }, [ btnRel, btnMain ]),
 				btnApplyAll,
 				btnCheck
@@ -1605,6 +1839,10 @@ return view.extend({
 		var prefix = st.tag_prefix || 'ZWRT-';
 		var customMsg = '';
 		var customMsgErr = false;
+		var lastDlBytes = 0;
+		var lastDlTs = 0;
+		var dlSpeedText = '';
+		var rebootGuardian = createRebootGuardian();
 
 		var hero = buildHeroSection();
 		var version = buildVersionSection();
@@ -1682,6 +1920,17 @@ return view.extend({
 				});
 				version.newMeta.appendChild(shaBtn);
 			}
+			if (info.release_notes) {
+				var notesBtn = E('button', {
+					'type': 'button',
+					'class': 'ota-chip ota-chip-copy',
+					'title': '查看该固件版本的更新日志'
+				}, '更新日志');
+				notesBtn.addEventListener('click', function() {
+					openFirmwareNotesModal(info, st.repo || '', prefix);
+				});
+				version.newMeta.appendChild(notesBtn);
+			}
 			if (st.repo)
 				version.newMeta.appendChild(E('span', { 'class': 'ota-chip' }, st.repo));
 		}
@@ -1689,7 +1938,8 @@ return view.extend({
 		function rebuildRollback(busy, disabled) {
 			var cur = st.current || '';
 			var imgs = (st.images || []).filter(function(t) { return t && t !== cur; });
-			bottom.imgCountPill.textContent = imgs.length + ' 个本地镜像';
+			var otaUsed = st.storage && st.storage.ota_used_kb ? (' · ' + kbHuman(st.storage.ota_used_kb)) : '';
+			bottom.imgCountPill.textContent = imgs.length + ' 个本地镜像' + otaUsed;
 			summaryImgVal.textContent = imgs.length + ' 个';
 			bottom.imgListWrap.innerHTML = '';
 			if (imgs.length === 0) {
@@ -1713,7 +1963,27 @@ return view.extend({
 						rbMode === 'wipe'
 					).then(function(ok) {
 						if (ok)
-							callUpgradeTag(tag, rbMode !== 'wipe', rbMode).then(function(r) { taskAccepted(r, 'upgrade'); }).catch(taskFailed);
+							callUpgradeTag(tag, rbMode !== 'wipe', rbMode).then(function(r) { taskAccepted(r, 'upgrade', tag); }).catch(taskFailed);
+					});
+				});
+				var btnDel = E('button', {
+					'type': 'button',
+					'class': 'ota-btn ota-btn-sm ota-btn-danger',
+					'title': '删除该本地镜像释放空间',
+					'disabled': (disabled || busy) ? 'disabled' : null
+				}, '删除');
+				btnDel.addEventListener('click', function() {
+					openSimpleConfirmModal('删除本地镜像', '确认删除本地缓存的镜像 ' + shortTag(tag, prefix) + ' 以释放空间？（不会影响当前运行系统）', '确认删除', true).then(function(ok) {
+						if (!ok) return;
+						btnDel.disabled = true;
+						callDeleteImage(tag).then(function(r) {
+							if (!r || !r.ok) {
+								setMsg('删除失败：' + ((r && r.error) || '未知错误'), true);
+								return;
+							}
+							setMsg('已清理本地镜像 ' + shortTag(tag, prefix), false);
+							return callStatus().then(applyStatus);
+						}).catch(taskFailed);
 					});
 				});
 				bottom.imgListWrap.appendChild(E('div', { 'class': 'ota-img-row' }, [
@@ -1721,7 +1991,7 @@ return view.extend({
 						E('div', { 'class': 'ota-img-name', 'title': tag }, shortTag(tag, prefix)),
 						E('div', { 'class': 'ota-ver-full' }, tag)
 					]),
-					btn
+					E('div', { 'style': 'display:flex;gap:6px;flex-shrink:0' }, [ btn, btnDel ])
 				]));
 			});
 		}
@@ -1808,6 +2078,33 @@ return view.extend({
 				version.newMeta.innerHTML = '';
 			}
 
+			if (st.storage && (st.storage.tmp_free_kb > 0 || st.storage.overlay_free_kb > 0)) {
+				hero.storagePill.textContent = 'RAM ' + kbHuman(st.storage.tmp_free_kb) + ' · 闪存 ' + kbHuman(st.storage.overlay_free_kb);
+				hero.storagePill.style.display = '';
+			} else {
+				hero.storagePill.style.display = 'none';
+			}
+
+			if (st.downloading) {
+				var now = Date.now();
+				var curBytes = Number(st.download_bytes || 0);
+				if (lastDlTs > 0 && now > lastDlTs && curBytes >= lastDlBytes) {
+					var bps = (curBytes - lastDlBytes) * 1000 / (now - lastDlTs);
+					if (bps >= 1048576) dlSpeedText = (bps / 1048576).toFixed(2) + ' MB/s';
+					else if (bps >= 1024) dlSpeedText = Math.round(bps / 1024) + ' KB/s';
+				}
+				lastDlBytes = curBytes;
+				lastDlTs = now;
+			} else {
+				lastDlBytes = 0;
+				lastDlTs = 0;
+				dlSpeedText = '';
+			}
+
+			if (flashing && !rebootGuardian.isActive()) {
+				rebootGuardian.start(target || (latest && latest.latest) || '', prefix);
+			}
+
 			var flags = {
 				opState: opState,
 				flashing: flashing,
@@ -1817,7 +2114,7 @@ return view.extend({
 				ready: ready,
 				customMsgErr: customMsgErr
 			};
-			var pct = updatePipelineView(pipeline, st, latest, flags);
+			var pct = updatePipelineView(pipeline, st, latest, flags, dlSpeedText);
 			updateHeroBanner(hero, st, latest, flags, pct, prefix);
 			hotUpdate.setDisabled(disabled || running);
 			backup.updateModeIndicators();
@@ -1830,7 +2127,7 @@ return view.extend({
 			applyStatus(st);
 		}
 
-		function taskAccepted(r, action) {
+		function taskAccepted(r, action, targetTag) {
 			if (!r || r.error || !r.started) {
 				taskFailed((r && r.error) || '无有效响应');
 				return;
@@ -1840,6 +2137,10 @@ return view.extend({
 				? '后台下载任务已启动，完成后将自动校验 SHA-256。'
 				: '刷前检查已通过，后台升级任务正在提交，校验完成后设备将自动重启。', false);
 			applyStatus(st);
+			if (action === 'upgrade' && targetTag && !rebootGuardian.isActive()) {
+				/* 提交刷写后若很快进入 flashing，轮询会自动拉起守护浮层 */
+				st._pendingUpgradeTarget = targetTag;
+			}
 		}
 
 		hero.btnRunPreflight.addEventListener('click', function() {
@@ -1897,7 +2198,7 @@ return view.extend({
 				useMode === 'wipe'
 			).then(function(ok) {
 				if (ok)
-					callUpgrade(useMode !== 'wipe', tag, useMode).then(function(r) { taskAccepted(r, 'upgrade'); }).catch(taskFailed);
+					callUpgrade(useMode !== 'wipe', tag, useMode).then(function(r) { taskAccepted(r, 'upgrade', tag); }).catch(taskFailed);
 			});
 		}
 
@@ -1914,6 +2215,37 @@ return view.extend({
 		});
 		bottom.chkMirror.addEventListener('change', savePrefs);
 		bottom.chkAuto.addEventListener('change', savePrefs);
+
+		bottom.btnMirrorTest.addEventListener('click', function() {
+			bottom.btnMirrorTest.disabled = true;
+			bottom.btnMirrorTest.textContent = '测速中…';
+			bottom.mirrorResultWrap.style.display = '';
+			bottom.mirrorResultWrap.innerHTML = '';
+			bottom.mirrorResultWrap.appendChild(E('span', { 'class': 'ota-mirror-note' }, '正在并发探测 GitHub 直连与加速镜像延迟…'));
+			callMirrorTest().then(function(res) {
+				bottom.btnMirrorTest.disabled = false;
+				bottom.btnMirrorTest.textContent = '测速优选';
+				bottom.mirrorResultWrap.innerHTML = '';
+				var list = (res && Array.isArray(res.results)) ? res.results : [];
+				if (!list.length) {
+					bottom.mirrorResultWrap.appendChild(E('span', { 'class': 'ota-mirror-note' }, (res && res.error) || '测速无返回'));
+					return;
+				}
+				list.forEach(function(item) {
+					var isBest = res.best && item.id === res.best;
+					var txt = item.label.replace(/^https?:\/\//, '').replace(/\/$/, '') + ' · ' +
+						(item.ok ? (item.latency_ms + 'ms') : '超时');
+					bottom.mirrorResultWrap.appendChild(E('span', {
+						'class': 'ota-chip' + (isBest ? ' is-hot-new' : '') + (!item.ok ? ' is-mirror-fail' : '')
+					}, (isBest ? '★ ' : '') + txt));
+				});
+			}).catch(function(e) {
+				bottom.btnMirrorTest.disabled = false;
+				bottom.btnMirrorTest.textContent = '测速优选';
+				bottom.mirrorResultWrap.innerHTML = '';
+				bottom.mirrorResultWrap.appendChild(E('span', { 'class': 'ota-mirror-note' }, '测速异常：' + e));
+			});
+		});
 
 		function saveSource(repoVal, prefixVal, assetVal) {
 			bottom.sourceNote.textContent = '保存中…';
@@ -1975,7 +2307,8 @@ return view.extend({
 		}
 
 		/* ---- Clean 3-Tab Shell (Firmware / Hot-Update / Backup & Settings) ---- */
-		var activeTab = 'firmware';
+		var hashTab = (window.location.hash || '').replace(/^#/, '');
+		var activeTab = (hashTab === 'hot' || hashTab === 'settings') ? hashTab : 'firmware';
 		var tabBtnFw = E('button', { 'type': 'button', 'class': 'ota-tab-btn is-active', 'role': 'tab', 'aria-selected': 'true' }, '固件升级');
 		var tabBtnHot = E('button', { 'type': 'button', 'class': 'ota-tab-btn', 'role': 'tab', 'aria-selected': 'false' }, [ '组件热更新', tabHotBadge ]);
 		var tabBtnCfg = E('button', { 'type': 'button', 'class': 'ota-tab-btn', 'role': 'tab', 'aria-selected': 'false' }, '备份与设置');
@@ -2015,6 +2348,10 @@ return view.extend({
 
 		function switchMainTab(id) {
 			activeTab = id;
+			try {
+				if (window.history && window.history.replaceState)
+					window.history.replaceState(null, '', '#' + id);
+			} catch (e) {}
 			var map = [
 				['firmware', tabBtnFw, paneFw],
 				['hot', tabBtnHot, paneHot],
@@ -2031,6 +2368,7 @@ return view.extend({
 		tabBtnFw.addEventListener('click', function() { switchMainTab('firmware'); });
 		tabBtnHot.addEventListener('click', function() { switchMainTab('hot'); });
 		tabBtnCfg.addEventListener('click', function() { switchMainTab('settings'); });
+		if (activeTab !== 'firmware') switchMainTab(activeTab);
 
 		var navBar = E('div', { 'class': 'ota-nav-bar', 'role': 'tablist', 'aria-label': 'OTA 功能分区' }, [
 			E('div', { 'class': 'ota-nav-tabs' }, [ tabBtnFw, tabBtnHot, tabBtnCfg ])

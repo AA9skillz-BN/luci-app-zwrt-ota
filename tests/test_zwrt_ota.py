@@ -675,6 +675,31 @@ logger() { :; }
         cron_lines = (self.root / "crontabs/root").read_text(encoding="utf-8").splitlines()
         self.assertEqual(cron_lines, ["15 4 * * * /usr/sbin/zwrt-ota check --cache >/dev/null 2>&1"])
 
+    def test_delete_image_and_storage_status(self):
+        img_dir = self.root
+        (img_dir / "ZWRT-AP3000M-20260101.bin").write_bytes(b"fake-bin-data")
+        (img_dir / "ZWRT-AP3000M-20260101.bin.json").write_text('{"tag":"ZWRT-AP3000M-20260101"}', encoding="utf-8")
+
+        res_bad = self.shell('cmd_delete_image "../evil"\n')
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertFalse(json.loads(res_bad.stdout)["ok"])
+
+        res_ok = self.shell('cmd_delete_image "ZWRT-AP3000M-20260101"\n')
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        data = json.loads(res_ok.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["deleted"], "ZWRT-AP3000M-20260101")
+        self.assertFalse((img_dir / "ZWRT-AP3000M-20260101.bin").exists())
+        self.assertFalse((img_dir / "ZWRT-AP3000M-20260101.bin.json").exists())
+
+        res_st = self.shell('cmd_ui_status\n')
+        self.assertEqual(res_st.returncode, 0, res_st.stderr)
+        st = json.loads(res_st.stdout)
+        self.assertIn("storage", st)
+        self.assertIn("tmp_free_kb", st["storage"])
+        self.assertIn("overlay_free_kb", st["storage"])
+        self.assertIn("ota_used_kb", st["storage"])
+
 
 @unittest.skipUnless(UCODE, "ucode runtime required (installed by CI)")
 class OtaRpcTests(unittest.TestCase):
@@ -819,6 +844,12 @@ print('zwrt-ota rpc verified\\n');
         self.assertIn(".ota-nav-bar", css)
         self.assertIn(".ota-summary-strip", css)
         self.assertIn("switchMainTab", js)
+        self.assertIn("createRebootGuardian", js)
+        self.assertIn("downloadLocalBackup", js)
+        self.assertIn("callDeleteImage", js)
+        self.assertIn("callMirrorTest", js)
+        self.assertIn(".ota-reboot-ring", css)
+        self.assertIn(".ota-mirror-res", css)
 
 
 if __name__ == "__main__":

@@ -501,6 +501,34 @@ return {
 					return { ok: false, error: trim(r.output) || '插件回滚启动失败' };
 				return parsed;
 			}
+		},
+
+		delete_image: {
+			args: { tag: '' },
+			call: function(req) {
+				if (!enabled())
+					return { ok: false, error: 'OTA 页面操作已关闭' };
+				let tag = trim(req.args.tag ?? '');
+				if (!valid_tag(tag))
+					return { ok: false, error: '镜像标签格式无效' };
+				let r = run('delete-image ' + tag);
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '删除本地镜像失败' };
+				return parsed;
+			}
+		},
+
+		mirror_test: {
+			call: function() {
+				if (!enabled())
+					return { ok: false, error: 'OTA 页面操作已关闭', results: [] };
+				let r = run('mirror-test');
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '镜像测速失败', results: [] };
+				return parsed;
+			}
 		}
 	}
 };
