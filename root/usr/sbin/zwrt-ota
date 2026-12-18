@@ -2189,13 +2189,19 @@ cmd_hot_apply() (
 		exit 1
 	fi
 
-	# 4) Pre-flight syntax verification on every staged JSON and /bin/sh script
+	# 4) Pre-flight syntax verification on every staged JSON, ucode (.uc) and /bin/sh script
 	local bad_file=""
 	while IFS="$(printf '\t')" read -r src dst_rel; do
 		case "$dst_rel" in
 			*.json)
 				if ! jq empty "$src" >/dev/null 2>&1; then
 					bad_file="JSON 语法校验失败: ${dst_rel}"
+					break
+				fi
+				;;
+			*.uc)
+				if command -v ucode >/dev/null 2>&1 && ! ucode -c "$src" >/dev/null 2>&1; then
+					bad_file="ucode 语法校验失败: ${dst_rel}"
 					break
 				fi
 				;;
@@ -2206,6 +2212,12 @@ cmd_hot_apply() (
 					'#!/bin/sh'*|'#!/usr/bin/env sh'*)
 						if ! sh -n "$src" >/dev/null 2>&1; then
 							bad_file="Shell 语法校验失败: ${dst_rel}"
+							break
+						fi
+						;;
+					'#!/usr/bin/ucode'*|'#!/usr/bin/env ucode'*)
+						if command -v ucode >/dev/null 2>&1 && ! ucode -c "$src" >/dev/null 2>&1; then
+							bad_file="ucode 语法校验失败: ${dst_rel}"
 							break
 						fi
 						;;

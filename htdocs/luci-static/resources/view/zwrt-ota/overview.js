@@ -634,6 +634,29 @@ function buildCustomBackupSection(state, callbacks) {
 
 	var manualSummary = E('span', {}, '正在统计已安装插件…');
 	var manualSaveNote = E('span', { 'class': 'ota-pill' }, '自动保存');
+	var btnSafeAll = E('button', {
+		'type': 'button', 'class': 'ota-btn ota-btn-primary ota-btn-sm',
+		'title': '保留基础网络/SSH、所有已安装 ZWRT 插件与代理配置，防止升级丢 SSH',
+		'click': function() {
+			state.plugins.forEach(function(p) {
+				if (p.installed) p.selected = true;
+			});
+			state.keepMode = 'custom';
+			persistKeepSelection();
+		}
+	}, '🛡️ 安全全保留');
+	var btnSafeCore = E('button', {
+		'type': 'button', 'class': 'ota-btn ota-btn-sm',
+		'title': '仅保留基础网络/SSH 与 ZWRT 核心插件，跳过大体积代理与扩展包',
+		'click': function() {
+			var coreIds = { network_wifi: 1, zwrt_theme: 1, zwrt_dash: 1, fm350: 1, turboacc: 1, fancontrol: 1 };
+			state.plugins.forEach(function(p) {
+				if (p.installed) p.selected = !!coreIds[p.id];
+			});
+			state.keepMode = 'custom';
+			persistKeepSelection();
+		}
+	}, '基础网络+核心');
 	var btnToggleAllInstalled = E('button', {
 		'type': 'button', 'class': 'ota-btn ota-btn-sm',
 		'click': function() {
@@ -666,6 +689,8 @@ function buildCustomBackupSection(state, callbacks) {
 			manualSummary,
 			E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;align-items:center' }, [
 				manualSaveNote,
+				btnSafeAll,
+				btnSafeCore,
 				btnToggleAllInstalled,
 				btnInvertInstalled,
 				E('button', {
@@ -677,7 +702,7 @@ function buildCustomBackupSection(state, callbacks) {
 						state.keepMode = 'custom';
 						persistKeepSelection();
 					}
-				}, '仅留插件(重置系统)'),
+				}, '仅留插件(重置系统/SSH)'),
 				E('button', {
 					'type': 'button', 'class': 'ota-btn ota-btn-sm',
 					'click': function() {
