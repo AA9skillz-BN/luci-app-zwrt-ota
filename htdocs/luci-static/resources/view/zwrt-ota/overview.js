@@ -1135,13 +1135,15 @@ function updatePipelineView(pipeline, st, latest, flags, speedText) {
 		pipeline.setStepState(3, 'active');
 	}
 	else if (flags.opState === 'running') {
-		pipeline.barFill.style.width = '65%';
-		pipeline.progPct.textContent = '校验中';
-		pipeline.progLabel.textContent = '后台任务运行中（下载 / SHA-256 校验）…';
+		var opDetail = String((st.operation && st.operation.detail) || '').trim();
+		var isPacking = /备份|配置包|打包/.test(opDetail);
+		pipeline.barFill.style.width = isPacking ? '85%' : '65%';
+		pipeline.progPct.textContent = isPacking ? '打包中' : '校验中';
+		pipeline.progLabel.textContent = opDetail || '后台任务运行中（下载 / SHA-256 校验）…';
 		pipeline.setStepState(0, 'done');
 		pipeline.setStepState(1, 'done');
-		pipeline.setStepState(2, 'active');
-		pipeline.setStepState(3, '');
+		pipeline.setStepState(2, isPacking ? 'done' : 'active');
+		pipeline.setStepState(3, isPacking ? 'active' : '');
 	}
 	else if (flags.ready) {
 		pipeline.barFill.style.width = '100%';

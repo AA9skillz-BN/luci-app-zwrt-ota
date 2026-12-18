@@ -661,7 +661,7 @@ build_custom_backup_tar() {
 	: > "$flist"
 
 	local p
-	for p in "$PENDING_FILE" "$RESULT_FILE" "$BACKUP_DIR" /etc/config/zwrt_ota; do
+	for p in "$PENDING_FILE" "$RESULT_FILE" /etc/config/zwrt_ota; do
 		[ -e "$p" ] && printf '%s\n' "${p#/}" >> "$flist"
 	done
 
@@ -700,6 +700,8 @@ build_custom_backup_tar() {
 		sed -i '\|^etc/openclash/core/clash_meta$|d' "$expanded"
 	fi
 
+	# 严禁将历史备份目录嵌套打进自定义保留包（防止指数级套娃膨胀撑爆 /tmp）
+	sed -i '\|^etc/zwrt-ota-backups/|d' "$expanded"
 	sort -u "$expanded" -o "$expanded"
 	if [ ! -s "$expanded" ]; then
 		rm -f "$expanded"
@@ -766,6 +768,22 @@ save_metadata() {
 		mv -f "$meta.tmp" "$meta" || die "保存本地镜像校验信息失败"
 }
 
+# 优先调用 openssl 硬件加速 SHA-256（ARMv8 Filogic 实测提速约 4x），无 openssl 时回退 sha256sum
+fast_sha256_file() {
+	if command -v openssl >/dev/null 2>&1; then
+		openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}'
+	else
+		sha256sum "$1" 2>/dev/null | awk '{print $1}'
+	fi
+}
+
+verify_sha256() {
+	local expected="$1" file="$2" got=""
+	[ -n "$expected" ] && [ -f "$file" ] || return 1
+	got=$(fast_sha256_file "$file")
+	[ -n "$got" ] && [ "$(printf '%s' "$got" | tr 'A-F' 'a-f')" = "$(printf '%s' "$expected" | tr 'A-F' 'a-f')" ]
+}
+
 # 1 = no authenticated local copy yet; 2 = present but invalid. No network here.
 verified_local() (
 	local want="$1" line TAG NAME SIZE SHA IMG am
@@ -783,7 +801,7 @@ verified_local() (
 	SHA=$(printf '%s' "$line" | cut -f4)
 	(validate_metadata) || return 2
 	[ "$(wc -c < "$IMG" | tr -d ' ')" = "$SIZE" ] || return 2
-	printf '%s  %s\n' "$SHA" "$IMG" | sha256sum -c - >/dev/null 2>&1 || return 2
+	verify_sha256 "$SHA" "$IMG" || return 2
 	printf '%s\n' "$IMG"
 )
 
@@ -973,7 +991,7 @@ cmd_download() {
 
 	if [ -f "$IMG" ] && [ "${SIZE:-0}" -gt 0 ]; then
 		now=$(wc -c < "$IMG" | tr -d ' ')
-		if [ "$now" = "$SIZE" ] && printf '%s  %s\n' "$SHA" "$IMG" | sha256sum -c - >/dev/null 2>&1; then
+		if [ "$now" = "$SIZE" ] && verify_sha256 "$SHA" "$IMG"; then
 			save_metadata
 			log "已存在且 SHA-256 验证通过：$IMG"
 			rm -f "$DL_TAG_FILE"
@@ -1027,7 +1045,8 @@ cmd_download() {
 		printf 'failed 下载文件大小与 Release 不符\n' > "$DL_RESULT_FILE"
 		die "下载文件大小与 Release 不符"
 	fi
-	if ! printf '%s  %s\n' "$SHA" "$PART" | sha256sum -c - >/dev/null 2>&1; then
+	[ -z "${ACTION:-}" ] || operation_state running "正在校验镜像 SHA-256 摘要…"
+	if ! verify_sha256 "$SHA" "$PART"; then
 		rm -f "$PART" "$DL_TAG_FILE"
 		printf 'failed sha256 校验失败\n' > "$DL_RESULT_FILE"
 		die "sha256 校验失败（镜像可能被篡改或下载不完整）"
@@ -1109,14 +1128,21 @@ cmd_upgrade() {
 		sh -n "$POST_SCRIPT_FILE" >/dev/null 2>&1 || die "更新后自动执行脚本存在语法错误，已阻止刷写"
 	fi
 
+	[ -z "${ACTION:-}" ] || operation_state running "正在校验固件格式与设备兼容性…"
 	sysupgrade -T "$IMG" || die "镜像校验失败，未提交升级"
 
-	# 升级前备份当前配置到跨 sysupgrade 保留的 /etc/zwrt-ota-backups（仅留最近 3 份）
+	# 防止旧版热更新残留的 keep.d 把 /etc/zwrt-ota-backups 递归打进 sysupgrade -b
+	if [ -f /lib/upgrade/keep.d/luci-app-zwrt-ota ] && grep -qx '/etc/zwrt-ota-backups' /lib/upgrade/keep.d/luci-app-zwrt-ota 2>/dev/null; then
+		sed -i '\|^/etc/zwrt-ota-backups$|d' /lib/upgrade/keep.d/luci-app-zwrt-ota 2>/dev/null || true
+	fi
+
+	# 升级前备份当前配置到 /etc/zwrt-ota-backups（仅留最近 2 份，绝不套娃打包）
+	[ -z "${ACTION:-}" ] || operation_state running "正在备份当前系统配置…"
 	mkdir -p "$BACKUP_DIR" 2>/dev/null || true
 	bk="$BACKUP_DIR/config-$(current_tag)-$(date +%Y%m%d-%H%M%S).tar.gz"
 	if sysupgrade -b "$bk" >/dev/null 2>&1; then
 		log "已备份配置：$bk"
-		ls -1t "$BACKUP_DIR"/config-*.tar.gz 2>/dev/null | awk 'NR>3' | while read -r old_bk; do
+		ls -1t "$BACKUP_DIR"/config-*.tar.gz 2>/dev/null | awk 'NR>2' | while read -r old_bk; do
 			rm -f "$old_bk"
 		done
 	else
@@ -1131,16 +1157,18 @@ cmd_upgrade() {
 	fi
 	sync
 
-	[ -z "${ACTION:-}" ] || operation_state flashing "镜像校验通过，正在提交 sysupgrade"
 	if [ "$up_mode" = "full" ]; then
+		[ -z "${ACTION:-}" ] || operation_state flashing "镜像校验通过，正在提交 sysupgrade"
 		log "开始升级（保存整份系统配置）→ $TAG"
 		sysupgrade "$IMG" || { rm -f "$PENDING_FILE" "$POST_PENDING_FILE"; die "sysupgrade 执行失败"; }
 	elif [ "$up_mode" = "custom" ] || { [ "$up_mode" = "wipe" ] && [ "$(post_script_enabled)" = "1" ] && [ -s "$POST_SCRIPT_FILE" ]; }; then
+		[ -z "${ACTION:-}" ] || operation_state running "正在构建自定义保留配置包…"
 		local custom_tar="/tmp/zwrt-ota-keep.$$.tar.gz"
 		build_custom_backup_tar "$custom_tar" "$up_mode" || {
 			rm -f "$custom_tar" "$PENDING_FILE" "$POST_PENDING_FILE"
 			die "构建自定义保留配置包失败"
 		}
+		[ -z "${ACTION:-}" ] || operation_state flashing "自定义配置包校验通过，正在提交 sysupgrade"
 		sysupgrade -T -f "$custom_tar" "$IMG" || {
 			rm -f "$custom_tar" "$PENDING_FILE" "$POST_PENDING_FILE"
 			die "自定义配置包校验失败，未提交升级"
@@ -1151,6 +1179,7 @@ cmd_upgrade() {
 			die "sysupgrade 执行失败"
 		}
 	else
+		[ -z "${ACTION:-}" ] || operation_state flashing "镜像校验通过，正在提交 sysupgrade"
 		log "开始升级（不保留配置）→ $TAG"
 		sysupgrade -n "$IMG" || { rm -f "$PENDING_FILE" "$POST_PENDING_FILE"; die "sysupgrade 执行失败"; }
 	fi
@@ -1414,7 +1443,7 @@ cmd_self_update() (
 	curl -fsSL --connect-timeout 8 --max-time 60 --max-filesize 16384 \
 		-o "$tmpdir/metadata" "$(asset_url "$tag" zwrt-ota-update.json)" || die "兼容信息下载失败"
 	[ "$(wc -c < "$tmpdir/metadata" | tr -d ' ')" = "$meta_size" ] || die "兼容信息大小不符"
-	printf '%s  %s\n' "$meta_sha" "$tmpdir/metadata" | sha256sum -c - >/dev/null 2>&1 || die "兼容信息 SHA-256 不符"
+	verify_sha256 "$meta_sha" "$tmpdir/metadata" || die "兼容信息 SHA-256 不符"
 	jq -e --arg abi "$abi" --arg model "$model" --arg tag "$tag" --arg sha "$script_sha" --argjson size "$script_size" '
 		type == "object" and .schema == 1
 		and (.model == "zwrt" or .model == "universal" or .model == $model)
@@ -1429,7 +1458,7 @@ cmd_self_update() (
 	curl -fsSL --connect-timeout 8 --max-time 60 --max-filesize 1048576 \
 		-o "$tmpdir/script" "$(asset_url "$tag" zwrt-ota)" || die "脚本下载失败"
 	[ "$(wc -c < "$tmpdir/script" | tr -d ' ')" = "$script_size" ] || die "脚本大小不符"
-	printf '%s  %s\n' "$script_sha" "$tmpdir/script" | sha256sum -c - >/dev/null 2>&1 || die "脚本 SHA-256 不符"
+	verify_sha256 "$script_sha" "$tmpdir/script" || die "脚本 SHA-256 不符"
 	[ "$(head -n 1 "$tmpdir/script")" = '#!/bin/sh' ] || die "更新内容不是 shell 脚本"
 	sh -n "$tmpdir/script" || die "新脚本语法检查失败"
 	chmod 0755 "$tmpdir/script" || die "设置脚本权限失败"
@@ -1669,7 +1698,7 @@ hot_file_changed() {
 		! cmp -s "$a" "$b"
 		return $?
 	fi
-	[ "$(sha256sum "$a" 2>/dev/null | awk '{print $1}')" != "$(sha256sum "$b" 2>/dev/null | awk '{print $1}')" ]
+	[ "$(fast_sha256_file "$a")" != "$(fast_sha256_file "$b")" ]
 }
 
 hot_uhttpd_healthy() {
