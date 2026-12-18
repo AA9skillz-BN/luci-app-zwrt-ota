@@ -600,7 +600,7 @@ cmd_preflight() {
 		if [ "$sel_cnt" -eq 0 ]; then
 			add_check_row "$tmp_checks" keep_plan "自定义保留配置策略" warn "未勾选任何已安装插件，升级后仅保留 OTA 升级记录（等同清空系统与插件配置）"
 		elif [ "$has_net" != "true" ]; then
-			add_check_row "$tmp_checks" keep_plan "自定义保留配置策略" warn "已勾选 $sel_cnt 个插件，但未勾选「基础网络与 Wi-Fi」：升级后 Wi-Fi 密码与后台 IP 将恢复默认"
+			add_check_row "$tmp_checks" keep_plan "自定义保留配置策略" warn "已勾选 $sel_cnt 个插件，但未勾选「基础网络与 Wi-Fi」：升级后 Wi-Fi 密码、后台 IP、登录密码与 SSH 密钥都将重置（可能暂时无法 SSH 连接）"
 		else
 			add_check_row "$tmp_checks" keep_plan "自定义保留配置策略" pass "已勾选 $sel_cnt 个模块（含基础网络与 Wi-Fi），升级时将按精确清单打包还原"
 		fi
@@ -700,17 +700,38 @@ build_custom_backup_tar() {
 		sed -i '\|^etc/openclash/core/clash_meta$|d' "$expanded"
 	fi
 
-	# 严禁将历史备份目录嵌套打进自定义保留包（防止指数级套娃膨胀撑爆 /tmp）
-	sed -i '\|^etc/zwrt-ota-backups/|d' "$expanded"
+	# 严禁将历史备份目录或易变临时缓存嵌套打进自定义保留包（防止套娃膨胀与无谓耗时）
+	sed -i '\|^etc/zwrt-ota-backups/|d; \|^opt/open-box/data/cache\.db|d; \|^opt/open-box/logs/|d' "$expanded"
 	sort -u "$expanded" -o "$expanded"
 	if [ ! -s "$expanded" ]; then
 		rm -f "$expanded"
 		return 1
 	fi
-	tar -czf "$out_tar" -C / -T "$expanded" 2>/dev/null
-	local rc=$?
-	rm -f "$expanded"
-	return "$rc"
+	# 使用 gzip -1 快速压缩（ARMv8 上比默认 -6 快 3~4 倍），并分别捕获 tar / gzip 退出码
+	local tar_err="/tmp/.zwrt-ota-tar-err.$$" rc_file="/tmp/.zwrt-ota-tar-rc.$$"
+	local gz_rc=0 tar_rc=1
+	( tar -cf - -C / -T "$expanded" 2>"$tar_err"; printf '%s' "$?" > "$rc_file" ) | gzip -1 > "$out_tar"
+	gz_rc=$?
+	[ -f "$rc_file" ] && tar_rc=$(cat "$rc_file" 2>/dev/null || echo 1)
+	rm -f "$rc_file" "$expanded"
+	if [ "$tar_rc" -ne 0 ] || [ "$gz_rc" -ne 0 ]; then
+		[ -s "$tar_err" ] && warn "打包错误详情：$(tail -n 3 "$tar_err" | tr '\n' ' ')"
+		rm -f "$tar_err"
+		return 1
+	fi
+	rm -f "$tar_err"
+	return 0
+}
+
+# 轻量核心配置快照（仅保留 /etc/config、Dropbear/SSH 与账号等核心文件，避免重复压缩百兆插件目录）
+backup_core_config() {
+	local out_tar="$1" p="" items=""
+	for p in /etc/config /etc/dropbear /etc/shadow /etc/passwd /etc/group /etc/rc.local /etc/firewall.user /etc/crontabs; do
+		[ -e "$p" ] && items="$items ${p#/}"
+	done
+	[ -n "$items" ] || return 1
+	# shellcheck disable=SC2086
+	tar -cf - -C / $items 2>/dev/null | gzip -1 > "$out_tar"
 }
 
 need_tools() {
@@ -819,10 +840,21 @@ operation_state() {
 		'{action:$action,state:$state,detail:$detail}' > "$OP_FILE.tmp" && mv -f "$OP_FILE.tmp" "$OP_FILE"
 }
 
+extract_error_summary() {
+	[ -s "$OP_LOG" ] || return 0
+	local matched=""
+	matched=$(grep -E 'zwrt-ota: (错误|警告)|tar:|gzip:|sysupgrade|失败|空间不足' "$OP_LOG" 2>/dev/null | tail -n 5)
+	if [ -n "$matched" ]; then
+		printf '%s' "$matched" | tail -c 600
+	else
+		tail -n 6 "$OP_LOG" 2>/dev/null | tail -c 600
+	fi
+}
+
 operation_exit() {
 	local rc=$?
 	if [ "$rc" -ne 0 ]; then
-		operation_state failed "$(tail -c 1200 "$OP_LOG" 2>/dev/null)"
+		operation_state failed "$(extract_error_summary)"
 		if [ "$ACTION" = download ] || [ -s "$DL_TAG_FILE" ]; then
 			rm -f "$DL_TAG_FILE"
 			printf 'failed 下载失败，见任务详情\n' > "$DL_RESULT_FILE"
@@ -1136,17 +1168,18 @@ cmd_upgrade() {
 		sed -i '\|^/etc/zwrt-ota-backups$|d' /lib/upgrade/keep.d/luci-app-zwrt-ota 2>/dev/null || true
 	fi
 
-	# 升级前备份当前配置到 /etc/zwrt-ota-backups（仅留最近 2 份，绝不套娃打包）
-	[ -z "${ACTION:-}" ] || operation_state running "正在备份当前系统配置…"
+	# 升级前仅备份轻量核心配置到 /etc/zwrt-ota-backups（<100KB，0.1s 完成，绝不重复打包插件大目录）
+	[ -z "${ACTION:-}" ] || operation_state running "正在备份轻量核心配置…"
 	mkdir -p "$BACKUP_DIR" 2>/dev/null || true
 	bk="$BACKUP_DIR/config-$(current_tag)-$(date +%Y%m%d-%H%M%S).tar.gz"
-	if sysupgrade -b "$bk" >/dev/null 2>&1; then
-		log "已备份配置：$bk"
+	if backup_core_config "$bk"; then
+		log "已备份核心配置：$bk"
 		ls -1t "$BACKUP_DIR"/config-*.tar.gz 2>/dev/null | awk 'NR>2' | while read -r old_bk; do
 			rm -f "$old_bk"
 		done
 	else
-		warn "配置备份失败（不影响升级）"
+		rm -f "$bk"
+		warn "核心配置备份失败（不影响升级）"
 	fi
 
 	printf '%s\n' "$TAG" > "$PENDING_FILE"
@@ -1243,6 +1276,13 @@ cmd_ui_status() {
 	[ -n "$ota_used" ] || ota_used=0
 	fast_m=""
 	[ -s "$HOT_FAST_MIRROR_FILE" ] && fast_m=$(tr -d '\r\n' < "$HOT_FAST_MIRROR_FILE" 2>/dev/null || true)
+	local op_tail="" op_st=""
+	op_st=$(printf '%s' "${op:-null}" | jq -r '.state // ""' 2>/dev/null)
+	if [ "$op_st" = "running" ] || [ "$op_st" = "flashing" ]; then
+		if [ -s "$OP_LOG" ]; then
+			op_tail=$(grep -E 'zwrt-ota:|verifying|upgrade:' "$OP_LOG" 2>/dev/null | tail -n 1 | cut -c1-140)
+		fi
+	fi
 	jq -n --arg current "$cur" --arg pending "$pend" --arg last_result "$last" \
 		--arg downloading "$dl_tag" --arg download_size "$dl_size" --arg download_bytes "$dl_bytes" \
 		--arg download_result "$dl_result" --argjson images "$imgs" \
@@ -1255,7 +1295,7 @@ cmd_ui_status() {
 		--arg repo "$(repo)" --arg tag_prefix "$(tag_prefix)" --arg asset_match "$am" \
 		--arg device_model "$(device_model)" --arg board_name "$(board_name)" --arg ota_model "$(ota_model)" \
 		--arg tmp_free "$tmp_free" --arg overlay_free "$overlay_free" --arg ota_used "$ota_used" \
-		--arg fast_mirror "$fast_m" \
+		--arg fast_mirror "$fast_m" --arg op_log_tail "$op_tail" \
 		--argjson cached "${cached:-null}" --argjson operation "${op:-null}" \
 		'{current:$current,pending:$pending,last_result:$last_result,downloading:$downloading,
 		  download_size:($download_size|tonumber),download_bytes:($download_bytes|tonumber),download_result:$download_result,
@@ -1265,7 +1305,7 @@ cmd_ui_status() {
 		  repo:$repo,tag_prefix:$tag_prefix,asset_match:$asset_match,
 		  device_model:$device_model,board_name:$board_name,ota_model:$ota_model,
 		  storage:{tmp_free_kb:($tmp_free|tonumber),overlay_free_kb:($overlay_free|tonumber),ota_used_kb:($ota_used|tonumber)},
-		  fast_mirror:$fast_mirror,
+		  fast_mirror:$fast_mirror,op_log_tail:$op_log_tail,
 		  cached:$cached,operation:$operation}'
 }
 

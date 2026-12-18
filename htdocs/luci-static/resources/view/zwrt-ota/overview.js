@@ -599,6 +599,7 @@ function buildPipelineSection() {
 	var progLabel = E('span', {}, '当前空闲');
 	var progPct = E('span', { 'style': 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:600' }, '0%');
 	var barFill = E('div', { 'class': 'ota-prog-fill' }, '');
+	var opTailEl = E('div', { 'class': 'ota-op-tail', 'style': 'display:none;margin-top:8px;font-size:11.5px;color:var(--ota-muted,#94a3b8);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis' }, '');
 	var inlinePfWrap = E('div', { 'class': 'ota-pf-list', 'style': 'margin-top:12px;display:none' }, '');
 
 	function setStepState(idx, mode) {
@@ -611,6 +612,7 @@ function buildPipelineSection() {
 		E('div', { 'class': 'ota-steps' }, steps.map(function(s) { return s.el; })),
 		E('div', { 'class': 'ota-prog-head' }, [ progLabel, progPct ]),
 		E('div', { 'class': 'ota-prog-track' }, [ barFill ]),
+		opTailEl,
 		inlinePfWrap
 	]);
 
@@ -620,6 +622,7 @@ function buildPipelineSection() {
 		progLabel: progLabel,
 		progPct: progPct,
 		barFill: barFill,
+		opTailEl: opTailEl,
 		inlinePfWrap: inlinePfWrap
 	};
 }
@@ -1128,7 +1131,7 @@ function updatePipelineView(pipeline, st, latest, flags, speedText) {
 	else if (flags.flashing) {
 		pipeline.barFill.style.width = '100%';
 		pipeline.progPct.textContent = '100%';
-		pipeline.progLabel.textContent = '镜像校验通过，正在提交刷写并准备重启…';
+		pipeline.progLabel.textContent = (st.operation && st.operation.detail) || '镜像校验通过，正在提交刷写并准备重启…';
 		pipeline.setStepState(0, 'done');
 		pipeline.setStepState(1, 'done');
 		pipeline.setStepState(2, 'done');
@@ -1175,6 +1178,17 @@ function updatePipelineView(pipeline, st, latest, flags, speedText) {
 
 	if (flags.customMsgErr)
 		pipeline.setStepState(st.downloading ? 1 : (flags.ready ? 3 : 2), 'err');
+
+	if (pipeline.opTailEl) {
+		var tailTxt = (flags.opState === 'running' || flags.flashing) ? String(st.op_log_tail || '').trim() : '';
+		if (tailTxt) {
+			pipeline.opTailEl.textContent = '▸ ' + tailTxt;
+			pipeline.opTailEl.title = tailTxt;
+			pipeline.opTailEl.style.display = 'block';
+		} else {
+			pipeline.opTailEl.style.display = 'none';
+		}
+	}
 
 	var showPipe = !!(flags.running || flags.ready || flags.customMsgErr ||
 		(latest && latest.update) ||
