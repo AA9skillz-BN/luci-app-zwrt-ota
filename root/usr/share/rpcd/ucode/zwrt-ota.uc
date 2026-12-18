@@ -65,6 +65,11 @@ function valid_hot_channel(ch) {
 	return ch == '' || ch == 'release' || ch == 'main';
 }
 
+function valid_snapshot_name(n) {
+	return type(n) == 'string' && length(n) > 7 && length(n) <= 128 &&
+		match(n, /^[A-Za-z0-9._-]+\.tar\.gz$/) && index(n, '..') < 0;
+}
+
 function parse_json(s, fallback) {
 	if (!s || length(trim(s)) == 0)
 		return fallback;
@@ -276,6 +281,8 @@ return {
 					c.set(CONF_PKG, 'main', 'keep_mode', 'custom');
 				}
 				c.commit(CONF_PKG);
+				if ('auto_check' in req.args)
+					run('sync-cron');
 				invalidate_read_caches();
 				return { ok: true };
 			}
@@ -527,6 +534,61 @@ return {
 				let parsed = parse_json(r.output, null);
 				if (!parsed)
 					return { ok: false, error: trim(r.output) || '镜像测速失败', results: [] };
+				return parsed;
+			}
+		},
+
+		snapshots_list: {
+			call: function() {
+				let r = run('snapshots-list');
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '无法读取配置快照列表', snapshots: [] };
+				return parsed;
+			}
+		},
+
+		snapshot_create: {
+			call: function() {
+				if (!enabled())
+					return { ok: false, error: 'OTA 页面操作已关闭' };
+				let r = run('snapshot-create');
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '创建核心配置快照失败' };
+				return parsed;
+			}
+		},
+
+		snapshot_restore: {
+			args: { name: '' },
+			call: function(req) {
+				if (!enabled())
+					return { ok: false, error: 'OTA 页面操作已关闭' };
+				let name = trim(req.args.name ?? '');
+				if (!valid_snapshot_name(name))
+					return { ok: false, error: '快照文件名格式无效' };
+				let r = run('snapshot-restore ' + name);
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '恢复配置快照失败' };
+				invalidate_read_caches();
+				return parsed;
+			}
+		},
+
+		snapshot_delete: {
+			args: { name: '' },
+			call: function(req) {
+				if (!enabled())
+					return { ok: false, error: 'OTA 页面操作已关闭' };
+				let name = trim(req.args.name ?? '');
+				if (!valid_snapshot_name(name))
+					return { ok: false, error: '快照文件名格式无效' };
+				let r = run('snapshot-delete ' + name);
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '删除配置快照失败' };
 				return parsed;
 			}
 		}

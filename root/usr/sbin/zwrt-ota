@@ -511,6 +511,77 @@ add_check_row() {
 		'{id:$id,title:$title,status:$status,detail:$detail}' >> "$file"
 }
 
+valid_snapshot_name() {
+	case "${1:-}" in
+		''|*/*|*..*) return 1 ;;
+		*.tar.gz) ;;
+		*) return 1 ;;
+	esac
+	case "$1" in
+		*[!A-Za-z0-9._-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 128 ]
+}
+
+audit_backup_bloat() {
+	local mode="$1" plugins_json="${2:-}"
+	if [ "$mode" = "wipe" ]; then
+		jq -cn '{top:[],bombs:[]}'
+		return 0
+	fi
+	local tmp_paths="/tmp/.zwrt-ota-bloat-p.$$" tmp_sizes="/tmp/.zwrt-ota-bloat-s.$$" tmp_bombs="/tmp/.zwrt-ota-bloat-b.$$"
+	: > "$tmp_paths"
+	: > "$tmp_sizes"
+	: > "$tmp_bombs"
+
+	if [ "$mode" = "full" ]; then
+		sysupgrade -l 2>/dev/null | head -n 400 >> "$tmp_paths" || true
+		if [ ! -s "$tmp_paths" ]; then
+			for p in /etc/config /etc/dropbear /etc/fm350 /opt/open-box /etc/openclash /www/luci-static/zwrt/wallpapers /etc/zwrt-ota-backups; do
+				[ -e "$p" ] && printf '%s\n' "$p" >> "$tmp_paths"
+			done
+		fi
+	else
+		[ -n "$plugins_json" ] || plugins_json=$(cmd_scan_plugins)
+		local ids id paths p
+		ids=$(printf '%s' "$plugins_json" | jq -r '.[] | select(.selected == true and .installed == true) | .id' 2>/dev/null)
+		for id in $ids; do
+			paths=$(module_paths_for_id "$id")
+			for p in $paths; do
+				[ -e "$p" ] && printf '%s\n' "$p" >> "$tmp_paths"
+			done
+		done
+	fi
+
+	# Deduplicate and measure sizes (KB), flagging recursive backup bombs & huge caches
+	sort -u "$tmp_paths" | while read -r p; do
+		[ -n "$p" ] && [ -e "$p" ] || continue
+		local kb
+		kb=$(du -sk "$p" 2>/dev/null | awk '{print $1}')
+		case "$kb" in ''|*[!0-9]*) kb=0 ;; esac
+		case "$p" in
+			/etc/zwrt-ota-backups|/etc/zwrt-ota-backups/*|*/cache.db*|*/logs/*)
+				printf '%s (%s KB)\n' "$p" "$kb" >> "$tmp_bombs"
+				;;
+			*.tar.gz|*.tgz)
+				[ "$kb" -ge 5120 ] && printf '%s (%s KB)\n' "$p" "$kb" >> "$tmp_bombs"
+				;;
+		esac
+		[ "$kb" -gt 0 ] && printf '%s\t%s\n' "$kb" "$p" >> "$tmp_sizes"
+	done
+
+	local top_json='[]' bombs_json='[]'
+	if [ -s "$tmp_sizes" ]; then
+		top_json=$(sort -rn -k1,1 "$tmp_sizes" | head -n 10 | awk -F '\t' '{print $1 "\t" $2}' | \
+			jq -Rn '[inputs | split("\t") | select(length == 2) | {kb:(.[0]|tonumber), path:.[1]}]' 2>/dev/null || printf '[]')
+	fi
+	if [ -s "$tmp_bombs" ]; then
+		bombs_json=$(sort -u "$tmp_bombs" | head -n 10 | jq -Rn '[inputs | select(length > 0)]' 2>/dev/null || printf '[]')
+	fi
+	rm -f "$tmp_paths" "$tmp_sizes" "$tmp_bombs"
+	jq -cn --argjson top "$top_json" --argjson bombs "$bombs_json" '{top:$top,bombs:$bombs}'
+}
+
 cmd_preflight() {
 	local want="" mode=""
 	while [ $# -gt 0 ]; do
@@ -639,6 +710,23 @@ cmd_preflight() {
 		add_check_row "$tmp_checks" pkg_mgr "后台软件包安装" pass "无进行中的软件包安装操作"
 	fi
 
+	# 8) Backup volume & recursive bomb Top-10 audit
+	local bloat_json backup_top='[]' backup_bombs='[]' bomb_cnt=0 top3_txt=""
+	bloat_json=$(audit_backup_bloat "$mode" "$plugins_json")
+	backup_top=$(printf '%s' "$bloat_json" | jq -c '.top // []' 2>/dev/null || printf '[]')
+	backup_bombs=$(printf '%s' "$bloat_json" | jq -c '.bombs // []' 2>/dev/null || printf '[]')
+	bomb_cnt=$(printf '%s' "$backup_bombs" | jq 'length' 2>/dev/null || echo 0)
+	top3_txt=$(printf '%s' "$backup_top" | jq -r '.[0:3] | map("\(.path) (\((.kb / 1024 * 10 | floor) / 10)MB)") | join("、")' 2>/dev/null || true)
+	if [ "$bomb_cnt" -gt 0 ]; then
+		local bombs_txt
+		bombs_txt=$(printf '%s' "$backup_bombs" | jq -r '.[0:3] | join("、")' 2>/dev/null || true)
+		add_check_row "$tmp_checks" backup_bloat "备份体积与套娃扫描" warn "检测到疑似备份套娃或易膨胀缓存路径（${bombs_txt}），建议清理或改用自定义保留避免刷机超时"
+	elif [ "$est_kb" -ge 20480 ]; then
+		add_check_row "$tmp_checks" backup_bloat "备份体积与套娃扫描" warn "预计保留配置约 $((est_kb / 1024)) MB（超过 20 MB 提醒线），主要占用：${top3_txt:-无}"
+	else
+		add_check_row "$tmp_checks" backup_bloat "备份体积与套娃扫描" pass "未发现冗余大文件或套娃备份路径（预估 $((est_kb / 1024)) MB）"
+	fi
+
 	local checks_json blocked warn_cnt can_proceed=true
 	checks_json=$(jq -s '.' "$tmp_checks" 2>/dev/null || printf '[]')
 	rm -f "$tmp_checks"
@@ -650,9 +738,11 @@ cmd_preflight() {
 		--argjson blocked_count "$blocked" --argjson warn_count "$warn_cnt" \
 		--arg mode "$mode" --arg tag "$want" \
 		--argjson est_backup_kb "$est_kb" --argjson mem_avail_kb "$mem_kb" --argjson free_disk_kb "$disk_kb" \
+		--argjson backup_top "$backup_top" --argjson backup_bombs "$backup_bombs" \
 		--argjson checks "$checks_json" \
 		'{ok:$ok,can_proceed:$can_proceed,blocked_count:$blocked_count,warn_count:$warn_count,
-		  mode:$mode,tag:$tag,est_backup_kb:$est_backup_kb,mem_avail_kb:$mem_avail_kb,free_disk_kb:$free_disk_kb,checks:$checks}'
+		  mode:$mode,tag:$tag,est_backup_kb:$est_backup_kb,mem_avail_kb:$mem_avail_kb,free_disk_kb:$free_disk_kb,
+		  backup_top:$backup_top,backup_bombs:$backup_bombs,checks:$checks}'
 }
 
 build_custom_backup_tar() {
@@ -975,7 +1065,12 @@ cmd_check() {
 
 	case "$mode" in
 		json) printf '%s\n' "$RESULT" ;;
-		cache|quiet) return 0 ;;
+		cache)
+			# 定时静默检查同步刷新组件热更新缓存，保证仪表盘更新徽章及时亮起
+			cmd_hot_check --channel release >/dev/null 2>&1 || true
+			return 0
+			;;
+		quiet) return 0 ;;
 		*)
 			log "设备机型 : $(device_model) ($(board_name))"
 			log "更新渠道 : $(repo) [$(tag_prefix)*]"
@@ -1174,7 +1269,7 @@ cmd_upgrade() {
 	bk="$BACKUP_DIR/config-$(current_tag)-$(date +%Y%m%d-%H%M%S).tar.gz"
 	if backup_core_config "$bk"; then
 		log "已备份核心配置：$bk"
-		ls -1t "$BACKUP_DIR"/config-*.tar.gz 2>/dev/null | awk 'NR>2' | while read -r old_bk; do
+		ls -1t "$BACKUP_DIR"/config-*.tar.gz 2>/dev/null | awk 'NR>3' | while read -r old_bk; do
 			rm -f "$old_bk"
 		done
 	else
@@ -1307,6 +1402,121 @@ cmd_ui_status() {
 		  storage:{tmp_free_kb:($tmp_free|tonumber),overlay_free_kb:($overlay_free|tonumber),ota_used_kb:($ota_used|tonumber)},
 		  fast_mirror:$fast_mirror,op_log_tail:$op_log_tail,
 		  cached:$cached,operation:$operation}'
+}
+
+cmd_snapshots_list() {
+	local tmp_list="/tmp/.zwrt-ota-snaps.$$" total_bytes=0
+	: > "$tmp_list"
+	if [ -d "$BACKUP_DIR" ]; then
+		ls -1t "$BACKUP_DIR"/*.tar.gz 2>/dev/null | while read -r f; do
+			[ -f "$f" ] || continue
+			local nm sz mt
+			nm=$(basename "$f")
+			valid_snapshot_name "$nm" || continue
+			sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+			case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+			mt=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || date +%s)
+			case "$mt" in ''|*[!0-9]*) mt=0 ;; esac
+			jq -cn --arg name "$nm" --argjson size_bytes "$sz" --argjson mtime "$mt" \
+				'{name:$name,size_bytes:$size_bytes,mtime:$mtime}' >> "$tmp_list"
+		done
+	fi
+	local arr
+	arr=$(jq -s '.' "$tmp_list" 2>/dev/null || printf '[]')
+	rm -f "$tmp_list"
+	total_bytes=$(printf '%s' "$arr" | jq '[.[].size_bytes] | add // 0' 2>/dev/null || echo 0)
+	jq -n --arg dir "$BACKUP_DIR" --argjson total_kb "$(( (total_bytes + 1023) / 1024 ))" --argjson snapshots "$arr" \
+		'{ok:true,dir:$dir,total_kb:$total_kb,snapshots:$snapshots}'
+}
+
+cmd_snapshot_create() {
+	mkdir -p "$BACKUP_DIR" 2>/dev/null || {
+		jq -n --arg error "无法创建快照目录 $BACKUP_DIR" '{ok:false,error:$error}'
+		return 1
+	}
+	local name="config-manual-$(date +%Y%m%d-%H%M%S).tar.gz"
+	local out="$BACKUP_DIR/$name"
+	if ! backup_core_config "$out"; then
+		rm -f "$out"
+		jq -n --arg error "创建核心配置快照失败" '{ok:false,error:$error}'
+		return 1
+	fi
+	ls -1t "$BACKUP_DIR"/config-*.tar.gz 2>/dev/null | awk 'NR>5' | while read -r old_bk; do
+		rm -f "$old_bk"
+	done
+	local sz
+	sz=$(wc -c < "$out" 2>/dev/null | tr -d ' ')
+	case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+	jq -n --arg name "$name" --argjson size_bytes "$sz" '{ok:true,name:$name,size_bytes:$size_bytes}'
+}
+
+cmd_snapshot_restore() {
+	local name="${1:-}"
+	if ! valid_snapshot_name "$name"; then
+		jq -n --arg error "快照文件名格式无效" '{ok:false,error:$error}'
+		return 1
+	fi
+	local path="$BACKUP_DIR/$name"
+	if [ ! -f "$path" ]; then
+		jq -n --arg error "未找到指定快照：$name" '{ok:false,error:$error}'
+		return 1
+	fi
+	local members
+	if ! members=$(tar -tzf "$path" 2>/dev/null); then
+		jq -n --arg error "快照压缩包损坏，已中止恢复" '{ok:false,error:$error}'
+		return 1
+	fi
+	if printf '%s\n' "$members" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+		jq -n --arg error "快照包含非法路径穿越条目，已拒绝恢复" '{ok:false,error:$error}'
+		return 1
+	fi
+	local root="${SNAPSHOT_RESTORE_ROOT:-/}"
+	mkdir -p "$root" 2>/dev/null || true
+	if ! tar -xzf "$path" -C "$root" 2>/dev/null; then
+		jq -n --arg error "解压恢复配置快照失败" '{ok:false,error:$error}'
+		return 1
+	fi
+	local cnt
+	cnt=$(printf '%s\n' "$members" | grep -c . 2>/dev/null || echo 0)
+	jq -n --arg restored "$name" --argjson files "$cnt" '{ok:true,restored:$restored,files:$files}'
+}
+
+cmd_snapshot_delete() {
+	local name="${1:-}"
+	if ! valid_snapshot_name "$name"; then
+		jq -n --arg error "快照文件名格式无效" '{ok:false,error:$error}'
+		return 1
+	fi
+	local path="$BACKUP_DIR/$name"
+	if [ ! -f "$path" ]; then
+		jq -n --arg error "未找到指定快照：$name" '{ok:false,error:$error}'
+		return 1
+	fi
+	rm -f "$path"
+	jq -n --arg deleted "$name" '{ok:true,deleted:$deleted}'
+}
+
+cmd_sync_cron() {
+	local cron_file="${CRON_FILE:-/etc/crontabs/root}"
+	local cron_dir
+	cron_dir=$(dirname "$cron_file")
+	mkdir -p "$cron_dir" 2>/dev/null || true
+	local want_auto
+	want_auto=$(cfg_or auto_check 1)
+	local tmp="/tmp/.zwrt-ota-cron.$$"
+	if [ -f "$cron_file" ]; then
+		grep -Ev '(zwrt-ota|ap3000m-ota)[[:space:]]+check[[:space:]]+--cache' "$cron_file" > "$tmp" 2>/dev/null || : > "$tmp"
+	else
+		: > "$tmp"
+	fi
+	if [ "$want_auto" != "0" ]; then
+		printf '15 4 * * * /usr/sbin/zwrt-ota check --cache >/dev/null 2>&1\n' >> "$tmp"
+	fi
+	mv -f "$tmp" "$cron_file"
+	if [ -x /etc/init.d/cron ] && [ "$cron_file" = "/etc/crontabs/root" ]; then
+		/etc/init.d/cron restart >/dev/null 2>&1 || true
+	fi
+	jq -n --argjson auto_check "$( [ "$want_auto" = 0 ] && echo false || echo true )" '{ok:true,auto_check:$auto_check}'
 }
 
 cmd_delete_image() {
@@ -2534,8 +2744,13 @@ main() {
 		hot-apply)     cmd_hot_apply "$@" ;;
 		hot-apply-all) cmd_hot_apply_all "$@" ;;
 		hot-rollback)  cmd_hot_rollback "$@" ;;
-		delete-image)  cmd_delete_image "$@" ;;
-		mirror-test)   cmd_mirror_test ;;
+		delete-image)     cmd_delete_image "$@" ;;
+		snapshots-list)   cmd_snapshots_list ;;
+		snapshot-create)  cmd_snapshot_create ;;
+		snapshot-restore) cmd_snapshot_restore "$@" ;;
+		snapshot-delete)  cmd_snapshot_delete "$@" ;;
+		sync-cron)        cmd_sync_cron ;;
+		mirror-test)      cmd_mirror_test ;;
 		script-check)  cmd_script_check "$@" ;;
 		script-dryrun) cmd_script_dryrun "$@" ;;
 		preflight)     cmd_preflight "$@" ;;

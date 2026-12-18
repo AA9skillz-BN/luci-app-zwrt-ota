@@ -58,15 +58,20 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("status", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("hot_list", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("hot_check", entry["read"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("snapshots_list", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("set_source", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("hot_apply", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("hot_apply_all", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("hot_rollback", entry["write"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("snapshot_create", entry["write"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("snapshot_restore", entry["write"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("snapshot_delete", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("zwrt_ota", entry["write"]["uci"])
 
         makefile = (REPO / "Makefile").read_text(encoding="utf-8")
         for needle in (
             "PKG_NAME:=luci-app-zwrt-ota",
+            "PKG_VERSION:=1.7.0",
             "PKGARCH:=all",
             "/usr/sbin/zwrt-ota",
             "$(LN) zwrt-ota $(1)/usr/sbin/ap3000m-ota",
@@ -107,6 +112,10 @@ class PackageContractTests(unittest.TestCase):
         if NODE:
             res = subprocess.run([NODE, "--check", str(js_path)], text=True, capture_output=True)
             self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_ucode_no_nul_regex_literals(self):
+        uc_src = (REPO / "root/usr/share/rpcd/ucode/zwrt-ota.uc").read_text(encoding="utf-8")
+        self.assertNotRegex(uc_src, r"/[^/\n]*\\x00[^/\n]*/")
 
 
 @unittest.skipUnless(BASH and JQ, "bash and jq are required")
@@ -700,6 +709,88 @@ logger() { :; }
         self.assertIn("overlay_free_kb", st["storage"])
         self.assertIn("ota_used_kb", st["storage"])
 
+    def test_v170_preflight_bloat_snapshots_and_sync_cron(self):
+        snap_root = self.root / "restore_root"
+        src_dir = self.root / "fake_etc"
+        (src_dir / "config").mkdir(parents=True, exist_ok=True)
+        (src_dir / "config/network").write_text("config interface 'lan'\n", encoding="utf-8")
+        big_cache = self.root / "logs" / "huge.log"
+        big_cache.parent.mkdir(parents=True, exist_ok=True)
+        big_cache.write_bytes(b"x" * 65536)
+
+        # Build a malicious path-traversal snapshot tarball to verify rejection
+        import io
+        import tarfile
+        (self.root / "backups").mkdir(parents=True, exist_ok=True)
+        evil_tar = self.root / "backups" / "evil-traversal.tar.gz"
+        with tarfile.open(evil_tar, "w:gz") as tf:
+            info = tarfile.TarInfo(name="../pwned.txt")
+            info.size = 3
+            tf.addfile(info, io.BytesIO(b"bad"))
+
+        res = self.shell(
+            f'''
+backup_core_config() {{
+    tar -cf - -C "{src_dir.as_posix()}" config 2>/dev/null | gzip -1 > "$1"
+}}
+sysupgrade() {{
+    if [ "$1" = "-l" ]; then
+        printf '%s\\n' "{big_cache.as_posix()}" "{(src_dir / 'config/network').as_posix()}"
+        return 0
+    fi
+    return 0
+}}
+mem_avail_kb() {{ printf '500000'; }}
+estimate_backup_kb() {{ printf '24576'; }}
+PF=$(cmd_preflight --mode full)
+printf '%s\\n' "$PF" > "$TASK_TMP/pf.json"
+
+CR=$(cmd_snapshot_create)
+printf '%s\\n' "$CR" > "$TASK_TMP/cr.json"
+SN=$(printf '%s' "$CR" | jq -r '.name')
+LS=$(cmd_snapshots_list)
+printf '%s\\n' "$LS" > "$TASK_TMP/ls.json"
+
+SNAPSHOT_RESTORE_ROOT="{snap_root.as_posix()}" cmd_snapshot_restore "$SN" > "$TASK_TMP/rs_ok.json"
+SNAPSHOT_RESTORE_ROOT="{snap_root.as_posix()}" cmd_snapshot_restore "evil-traversal.tar.gz" > "$TASK_TMP/rs_bad.json" || true
+cmd_snapshot_delete "$SN" > "$TASK_TMP/del.json"
+
+CRON_FILE="$TASK_TMP/crontab.root"
+cfg() {{ [ "$1" = "auto_check" ] && printf '1' || return 1; }}
+cmd_sync_cron > "$TASK_TMP/cron_on.json"
+cp "$CRON_FILE" "$TASK_TMP/cron_after_on"
+cfg() {{ [ "$1" = "auto_check" ] && printf '0' || return 1; }}
+cmd_sync_cron > "$TASK_TMP/cron_off.json"
+cp "$CRON_FILE" "$TASK_TMP/cron_after_off"
+''',
+            API_JSON="[]",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        pf = json.loads((self.root / "pf.json").read_text(encoding="utf-8"))
+        self.assertTrue(len(pf["backup_top"]) >= 1)
+        self.assertTrue(len(pf["backup_bombs"]) >= 1)
+        bloat_row = [c for c in pf["checks"] if c["id"] == "backup_bloat"][0]
+        self.assertEqual(bloat_row["status"], "warn")
+
+        cr = json.loads((self.root / "cr.json").read_text(encoding="utf-8"))
+        self.assertTrue(cr["ok"])
+        ls_data = json.loads((self.root / "ls.json").read_text(encoding="utf-8"))
+        self.assertTrue(ls_data["ok"])
+        self.assertTrue(any(s["name"] == cr["name"] for s in ls_data["snapshots"]))
+
+        rs_ok = json.loads((self.root / "rs_ok.json").read_text(encoding="utf-8"))
+        self.assertTrue(rs_ok["ok"])
+        self.assertTrue((snap_root / "config/network").is_file())
+        rs_bad = json.loads((self.root / "rs_bad.json").read_text(encoding="utf-8"))
+        self.assertFalse(rs_bad["ok"])
+        self.assertIn("路径穿越", rs_bad["error"])
+
+        del_res = json.loads((self.root / "del.json").read_text(encoding="utf-8"))
+        self.assertTrue(del_res["ok"])
+        self.assertIn("zwrt-ota check --cache", (self.root / "cron_after_on").read_text(encoding="utf-8"))
+        self.assertNotIn("zwrt-ota check --cache", (self.root / "cron_after_off").read_text(encoding="utf-8"))
+
 
 @unittest.skipUnless(UCODE, "ucode runtime required (installed by CI)")
 class OtaRpcTests(unittest.TestCase):
@@ -800,6 +891,16 @@ assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash,bad;id', channel: 'relea
 output = '{"ok":true,"started":true,"id":"zwrt-dash"}';
 assert(api.hot_rollback.call({ args: { id: 'zwrt-dash' } }).started == true);
 assert(api.hot_rollback.call({ args: { id: 'bad' } }).ok == false);
+output = '{"ok":true,"dir":"/etc/zwrt-ota-backups","total_kb":12,"snapshots":[]}';
+assert(api.snapshots_list.call().ok == true);
+output = '{"ok":true,"name":"config-manual-20261218.tar.gz","size_bytes":4096}';
+assert(api.snapshot_create.call().ok == true);
+output = '{"ok":true,"restored":"config-manual-20261218.tar.gz","files":10}';
+assert(api.snapshot_restore.call({ args: { name: 'config-manual-20261218.tar.gz' } }).ok == true);
+assert(api.snapshot_restore.call({ args: { name: '../evil.tar.gz' } }).ok == false);
+output = '{"ok":true,"deleted":"config-manual-20261218.tar.gz"}';
+assert(api.snapshot_delete.call({ args: { name: 'config-manual-20261218.tar.gz' } }).ok == true);
+assert(api.snapshot_delete.call({ args: { name: 'bad;rm.tar.gz' } }).ok == false);
 
 is_enabled = '0';
 let count = length(calls);

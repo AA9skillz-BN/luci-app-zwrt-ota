@@ -25,6 +25,10 @@ var callHotApplyAll = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_apply_
 var callHotRollback = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_rollback', params: [ 'id' ], expect: {} });
 var callDeleteImage = rpc.declare({ object: 'luci.zwrt_ota', method: 'delete_image', params: [ 'tag' ], expect: {} });
 var callMirrorTest = rpc.declare({ object: 'luci.zwrt_ota', method: 'mirror_test', expect: {} });
+var callSnapshotsList = rpc.declare({ object: 'luci.zwrt_ota', method: 'snapshots_list', expect: {} });
+var callSnapshotCreate = rpc.declare({ object: 'luci.zwrt_ota', method: 'snapshot_create', expect: {} });
+var callSnapshotRestore = rpc.declare({ object: 'luci.zwrt_ota', method: 'snapshot_restore', params: [ 'name' ], expect: {} });
+var callSnapshotDelete = rpc.declare({ object: 'luci.zwrt_ota', method: 'snapshot_delete', params: [ 'name' ], expect: {} });
 
 var SCRIPT_TEMPLATES = {
 	openbox_tune: [
@@ -127,7 +131,7 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
-var OTA_ASSET_VER = '1.4.0';
+var OTA_ASSET_VER = '1.7.0';
 
 function downloadLocalBackup() {
 	var sid = (typeof rpc !== 'undefined' && typeof rpc.getSessionID === 'function') ? rpc.getSessionID() : '';
@@ -406,6 +410,25 @@ function renderPreflightRows(container, pf) {
 			])
 		]));
 	});
+	var topList = Array.isArray(pf.backup_top) ? pf.backup_top : [];
+	var bombList = Array.isArray(pf.backup_bombs) ? pf.backup_bombs : [];
+	if (topList.length > 0 && (bombList.length > 0 || Number(pf.est_backup_kb || 0) >= 2048)) {
+		var openByDef = bombList.length > 0 || Number(pf.est_backup_kb || 0) >= 20480;
+		var listEl = E('div', { 'class': 'ota-pf-bloat-list' }, topList.map(function(row) {
+			var isBomb = bombList.some(function(b) { return b.indexOf(row.path) === 0; });
+			return E('div', { 'class': 'ota-pf-bloat-row' + (isBomb ? ' is-bomb' : '') }, [
+				E('span', { 'class': 'ota-pf-bloat-path', 'title': row.path }, (isBomb ? '⚠ ' : '') + row.path),
+				E('span', { 'class': 'ota-pf-bloat-size' }, kbHuman(row.kb))
+			]);
+		}));
+		container.appendChild(E('details', {
+			'class': 'ota-pf-bloat',
+			'open': openByDef ? 'open' : null
+		}, [
+			E('summary', {}, '备份体积 Top ' + topList.length + ' 占用明细（总预估 ' + kbHuman(pf.est_backup_kb || 0) + '）'),
+			listEl
+		]));
+	}
 }
 
 function openSimpleConfirmModal(title, message, warningText, confirmLabel, isDanger) {
@@ -1108,7 +1131,7 @@ function buildBottomSection(st) {
 			E('div', { 'class': 'ota-pref-row' }, [
 				E('div', {}, [
 					E('div', { 'class': 'ota-pref-title' }, '每日静默自动检查'),
-					E('div', { 'class': 'ota-pref-desc' }, '每日 04:15 后台刷新更新缓存，进入页面即可秒显最新版本')
+					E('div', { 'class': 'ota-pref-desc' }, '每日 04:15 同步刷新固件与热更新组件缓存，仪表盘与 OTA 页秒显更新徽章')
 				]),
 				makeToggle(chkAuto)
 			]),
@@ -1136,6 +1159,139 @@ function buildBottomSection(st) {
 		sourceNote: sourceNote,
 		btnSaveSource: btnSaveSource,
 		btnResetSource: btnResetSource
+	};
+}
+
+function buildSnapshotsSection(onMsg) {
+	var countPill = E('span', { 'class': 'ota-pill' }, '核心快照');
+	var btnCreate = E('button', { 'class': 'ota-btn ota-btn-primary ota-btn-sm', 'type': 'button' }, '立即创建快照');
+	var btnRefresh = E('button', { 'class': 'ota-btn ota-btn-sm', 'type': 'button' }, '刷新');
+	var listWrap = E('div', { 'class': 'ota-snap-list' }, [
+		E('div', { 'class': 'ota-img-empty' }, '切换到本页后自动加载本地核心配置快照…')
+	]);
+	var loadedOnce = false;
+
+	function fmtSnapSize(bytes) {
+		var b = Number(bytes || 0);
+		if (b >= 1048576) return (b / 1048576).toFixed(2) + ' MB';
+		return Math.max(1, Math.round(b / 1024)) + ' KB';
+	}
+
+	function loadList() {
+		loadedOnce = true;
+		btnRefresh.disabled = true;
+		return callSnapshotsList().then(function(res) {
+			btnRefresh.disabled = false;
+			var list = (res && Array.isArray(res.snapshots)) ? res.snapshots : [];
+			countPill.textContent = list.length + ' 份快照' + (res && res.total_kb ? (' · ' + kbHuman(res.total_kb)) : '');
+			listWrap.innerHTML = '';
+			if (list.length === 0) {
+				listWrap.appendChild(E('div', { 'class': 'ota-img-empty' },
+					'暂无本地核心配置快照（刷机前会自动保存，也可点击右上角随时手动留档）'));
+				return;
+			}
+			list.forEach(function(item) {
+				var btnRestore = E('button', { 'class': 'ota-btn ota-btn-sm', 'type': 'button' }, '恢复此快照');
+				var btnDel = E('button', { 'class': 'ota-btn ota-btn-sm ota-btn-danger', 'type': 'button' }, '删除');
+				btnRestore.addEventListener('click', function() {
+					openSimpleConfirmModal(
+						'确认恢复配置快照？',
+						'即将使用快照 ' + item.name + ' 覆盖当前 /etc/config 与 SSH 核心配置。',
+						'恢复后建议在系统管理中重启或重载相关网络服务使全部配置生效。',
+						'确认恢复',
+						true
+					).then(function(ok) {
+						if (!ok) return;
+						btnRestore.disabled = true;
+						callSnapshotRestore(item.name).then(function(r) {
+							btnRestore.disabled = false;
+							if (!r || !r.ok) {
+								onMsg('恢复快照失败：' + ((r && r.error) || '未知错误'), true);
+								return;
+							}
+							onMsg('已恢复快照 ' + item.name + '（共还原 ' + (r.files || 0) + ' 个文件），建议按需重启生效', false);
+						}).catch(function(e) {
+							btnRestore.disabled = false;
+							onMsg('恢复快照异常：' + e, true);
+						});
+					});
+				});
+				btnDel.addEventListener('click', function() {
+					openSimpleConfirmModal(
+						'删除配置快照',
+						'确认删除本地快照 ' + item.name + '？',
+						'删除仅清理历史留档，不会影响当前运行中的路由器配置。',
+						'确认删除',
+						true
+					).then(function(ok) {
+						if (!ok) return;
+						btnDel.disabled = true;
+						callSnapshotDelete(item.name).then(function(r) {
+							if (!r || !r.ok) {
+								btnDel.disabled = false;
+								onMsg('删除快照失败：' + ((r && r.error) || '未知错误'), true);
+								return;
+							}
+							onMsg('已删除配置快照 ' + item.name, false);
+							loadList();
+						}).catch(function(e) {
+							btnDel.disabled = false;
+							onMsg('删除快照异常：' + e, true);
+						});
+					});
+				});
+				listWrap.appendChild(E('div', { 'class': 'ota-snap-row' }, [
+					E('div', { 'style': 'min-width:0;flex:1' }, [
+						E('div', { 'class': 'ota-img-name', 'title': item.name }, item.name),
+						E('div', { 'class': 'ota-snap-meta' }, fmtSnapSize(item.size_bytes) + (item.mtime ? (' · ' + fmtTime(item.mtime)) : ''))
+					]),
+					E('div', { 'style': 'display:flex;gap:6px;flex-shrink:0' }, [ btnRestore, btnDel ])
+				]));
+			});
+		}).catch(function(e) {
+			btnRefresh.disabled = false;
+			listWrap.innerHTML = '';
+			listWrap.appendChild(E('div', { 'class': 'ota-img-empty' }, '加载快照列表失败：' + e));
+		});
+	}
+
+	btnRefresh.addEventListener('click', loadList);
+	btnCreate.addEventListener('click', function() {
+		btnCreate.disabled = true;
+		btnCreate.textContent = '创建中…';
+		callSnapshotCreate().then(function(r) {
+			btnCreate.disabled = false;
+			btnCreate.textContent = '立即创建快照';
+			if (!r || !r.ok) {
+				onMsg('创建快照失败：' + ((r && r.error) || '未知错误'), true);
+				return;
+			}
+			onMsg('已创建核心配置快照 ' + r.name + '（' + fmtSnapSize(r.size_bytes) + '）', false);
+			loadList();
+		}).catch(function(e) {
+			btnCreate.disabled = false;
+			btnCreate.textContent = '立即创建快照';
+			onMsg('创建快照异常：' + e, true);
+		});
+	});
+
+	var card = E('div', { 'class': 'ota-card' }, [
+		E('div', { 'class': 'ota-sec-head' }, [
+			E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;gap:8px' }, [
+				E('h3', { 'class': 'ota-sec-title' }, '核心配置快照抽屉'),
+				countPill
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' }, [ btnRefresh, btnCreate ])
+		]),
+		E('div', { 'class': 'ota-pref-desc', 'style': 'margin:-4px 0 10px' },
+			'仅留存 /etc/config、Dropbear 与系统账号等轻量核心配置（通常 <100 KB，最多保留 5 份），永不递归嵌套打包'),
+		listWrap
+	]);
+
+	return {
+		card: card,
+		ensureLoaded: function() { if (!loadedOnce) loadList(); },
+		reload: loadList
 	};
 }
 
@@ -2382,8 +2538,10 @@ return view.extend({
 		var paneHot = E('div', { 'class': 'ota-pane', 'style': 'display:none' }, [
 			hotUpdate.card
 		]);
+		var snapshots = buildSnapshotsSection(setMsg);
 		var paneCfg = E('div', { 'class': 'ota-pane', 'style': 'display:none' }, [
 			backup.card,
+			snapshots.card,
 			bottom.grid
 		]);
 
@@ -2404,6 +2562,8 @@ return view.extend({
 				item[1].setAttribute('aria-selected', on ? 'true' : 'false');
 				item[2].style.display = on ? '' : 'none';
 			});
+			if (activeTab === 'settings')
+				snapshots.ensureLoaded();
 		}
 
 		tabBtnFw.addEventListener('click', function() { switchMainTab('firmware'); });

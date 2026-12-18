@@ -12,7 +12,8 @@
 					"script_check",
 					"hot_list",
 					"hot_check",
-					"mirror_test"
+					"mirror_test",
+					"snapshots_list"
 				]
 			},
 			"uci": [
@@ -33,7 +34,10 @@
 					"script_dryrun",
 					"hot_apply",
 					"hot_apply_all",
-					"hot_rollback"
+					"hot_rollback",
+					"snapshot_create",
+					"snapshot_restore",
+					"snapshot_delete"
 				]
 			},
 			"uci": [
