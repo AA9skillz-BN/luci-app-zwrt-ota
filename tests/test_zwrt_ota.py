@@ -71,7 +71,7 @@ class PackageContractTests(unittest.TestCase):
         makefile = (REPO / "Makefile").read_text(encoding="utf-8")
         for needle in (
             "PKG_NAME:=luci-app-zwrt-ota",
-            "PKG_VERSION:=1.7.0",
+            "PKG_VERSION:=1.7.1",
             "PKGARCH:=all",
             "/usr/sbin/zwrt-ota",
             "$(LN) zwrt-ota $(1)/usr/sbin/ap3000m-ota",
@@ -629,6 +629,97 @@ cmd_hot_apply zwrt-dash --ref v9.9.9
                 self.assertIn(expect_err, parsed["error"], f"{label}: {parsed}")
                 self.assertEqual(orig.read_text(encoding="utf-8"), "// untouched\n")
 
+    def test_hot_update_ucode_module_and_script_validation(self):
+        """ES modules under /usr/share/ucode/ validate via -cmodule -o /dev/null (no ./uc.out leak)."""
+        sr = self.root / "sysroot_ucmod"
+        (sr / "www/luci-static/zwrt").mkdir(parents=True, exist_ok=True)
+        (sr / "www/luci-static/zwrt/cascade.css").write_text("/* old */\n", encoding="utf-8")
+
+        tb_ok = self.root / "theme-ucmod-ok.tar.gz"
+        self._build_plugin_tarball(
+            tb_ok,
+            "luci-theme-zwrt-2.5.0",
+            {
+                "Makefile": "PKG_NAME:=luci-theme-zwrt\nPKG_VERSION:=2.5.0\n",
+                "htdocs/luci-static/zwrt/cascade.css": "/* 2.5.0 */\n",
+                "root/usr/share/ucode/luci/zwrt/config.uc": "function x() { return 1; }\nexport { x };\n",
+                "root/usr/share/rpcd/ucode/zwrt-theme.uc": "return { ok: true };\n",
+            },
+        )
+        tb_bad = self.root / "theme-ucmod-bad.tar.gz"
+        self._build_plugin_tarball(
+            tb_bad,
+            "luci-theme-zwrt-2.5.1",
+            {
+                "Makefile": "PKG_NAME:=luci-theme-zwrt\nPKG_VERSION:=2.5.1\n",
+                "root/usr/share/ucode/luci/zwrt/config.uc": "BROKEN_SYNTAX\n",
+            },
+        )
+
+        # Fake ucode enforcing real ucode semantics: `export` requires `-cmodule`, `return` requires `-c`, and `-o /dev/null` is mandatory
+        fake_bin = self.root / "fake_ucode_bin"
+        fake_bin.mkdir(exist_ok=True)
+        fake_uc = fake_bin / "ucode"
+        fake_uc.write_text(
+            """#!/bin/sh
+mode=""
+out=""
+src=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -c) mode="script" ;;
+        -cmodule) mode="module" ;;
+        -L) shift ;;
+        -o) shift; out="$1" ;;
+        -*) ;;
+        *) src="$1" ;;
+    esac
+    shift
+done
+[ -n "$out" ] || { echo "missing -o /dev/null" >&2; exit 2; }
+grep -q "BROKEN_SYNTAX" "$src" && exit 255
+if grep -q "^export " "$src"; then
+    [ "$mode" = "module" ] && exit 0 || exit 255
+fi
+if grep -q "^return " "$src"; then
+    [ "$mode" = "script" ] && exit 0 || exit 255
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        fake_uc.chmod(0o755)
+
+        res = self.shell(
+            f'''
+export PATH="{fake_bin.as_posix()}:$PATH"
+command -v flock >/dev/null 2>&1 || flock() {{ return 0; }}
+HOT_ROOT="{sr.as_posix()}"
+HOT_STATE_DIR="$HOT_ROOT/etc/zwrt-ota-hotplug"
+TAR_CUR="{tb_ok.as_posix()}"
+curl() {{
+    local dest=""
+    while [ "$#" -gt 0 ]; do
+        [ "$1" = "-o" ] && {{ shift; dest="$1"; }}
+        shift
+    done
+    cp "$TAR_CUR" "$dest"
+    return 0
+}}
+cmd_hot_apply zwrt --ref v2.5.0 > "$TASK_TMP/ok.json"
+TAR_CUR="{tb_bad.as_posix()}"
+cmd_hot_apply zwrt --ref v2.5.1 > "$TASK_TMP/bad.json" || true
+''',
+            API_JSON="[]",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        ok_res = json.loads((self.root / "ok.json").read_text(encoding="utf-8"))
+        self.assertTrue(ok_res["ok"], ok_res)
+        bad_res = json.loads((self.root / "bad.json").read_text(encoding="utf-8"))
+        self.assertFalse(bad_res["ok"], bad_res)
+        self.assertIn("ucode 语法校验失败", bad_res["error"])
+        self.assertFalse((self.root / "uc.out").exists())
+
     def test_uci_defaults_migration_is_idempotent_and_cleans_legacy_cron(self):
         script_src = (REPO / "root/etc/uci-defaults/99-zwrt-ota").read_text(encoding="utf-8")
         # Redirect filesystem paths into temp root
@@ -931,6 +1022,46 @@ print('zwrt-ota rpc verified\\n');
             result = subprocess.run([UCODE, str(script)], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("zwrt-ota rpc verified", result.stdout)
+
+    def test_real_ucode_module_and_staged_import_syntax_check(self):
+        """Real ucode binary accepts export modules (-cmodule) & staged -L imports and rejects broken syntax."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            stage_lib = t / "pkg/root/usr/share/ucode"
+            (stage_lib / "luci/zwrt").mkdir(parents=True)
+            mod_ok = stage_lib / "luci/zwrt/config.uc"
+            write_lf(mod_ok, "function hi() { return 'ok'; }\nexport { hi };\n")
+            mod_bad = stage_lib / "luci/zwrt/bad.uc"
+            write_lf(mod_bad, "export function broken( {\n")
+            rpcd = t / "pkg/root/usr/share/rpcd/ucode/test.uc"
+            rpcd.parent.mkdir(parents=True)
+            write_lf(rpcd, "import { hi } from 'luci.zwrt.config';\nreturn { test: { call: function() { return hi(); } } };\n")
+
+            cli_src = re.sub(r'^main "\$@"\s*$', "", (REPO / "root/usr/sbin/zwrt-ota").read_text(encoding="utf-8"), flags=re.M)
+            lib_sh = t / "zwrt-ota-lib.sh"
+            write_lf(lib_sh, cli_src)
+            runner = t / "run.sh"
+            write_lf(
+                runner,
+                f"""#!/bin/sh
+set -eu
+cd "{t.as_posix()}"
+. "{lib_sh.as_posix()}"
+hot_check_ucode_syntax "{mod_ok.as_posix()}" "usr/share/ucode/luci/zwrt/config.uc" "{stage_lib.as_posix()}"
+hot_check_ucode_syntax "{rpcd.as_posix()}" "usr/share/rpcd/ucode/test.uc" "{stage_lib.as_posix()}"
+if hot_check_ucode_syntax "{mod_bad.as_posix()}" "usr/share/ucode/luci/zwrt/bad.uc" "{stage_lib.as_posix()}"; then
+    echo "expected broken module to fail" >&2
+    exit 1
+fi
+[ ! -e "{(t / 'uc.out').as_posix()}" ] || {{ echo "leaked uc.out" >&2; exit 1; }}
+echo "real ucode module check ok"
+""",
+            )
+            env = os.environ.copy()
+            env["PATH"] = f"{Path(UCODE).parent}:{env.get('PATH', '')}"
+            res = subprocess.run(["sh", str(runner)], text=True, capture_output=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("real ucode module check ok", res.stdout)
 
     def test_release_notes_and_compact_density_contracts(self):
         cli = (REPO / "root/usr/sbin/zwrt-ota").read_text(encoding="utf-8")

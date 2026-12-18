@@ -131,7 +131,7 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
-var OTA_ASSET_VER = '1.7.0';
+var OTA_ASSET_VER = '1.7.1';
 
 function downloadLocalBackup() {
 	var sid = (typeof rpc !== 'undefined' && typeof rpc.getSessionID === 'function') ? rpc.getSessionID() : '';
