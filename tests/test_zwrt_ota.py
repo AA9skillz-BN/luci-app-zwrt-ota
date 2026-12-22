@@ -56,13 +56,13 @@ class PackageContractTests(unittest.TestCase):
         acl = json.loads((REPO / "root/usr/share/rpcd/acl.d/luci-app-zwrt-ota.json").read_text(encoding="utf-8"))
         entry = acl["luci-app-zwrt-ota"]
         self.assertIn("status", entry["read"]["ubus"]["luci.zwrt_ota"])
-        self.assertIn("hot_list", entry["read"]["ubus"]["luci.zwrt_ota"])
-        self.assertIn("hot_check", entry["read"]["ubus"]["luci.zwrt_ota"])
+        self.assertNotIn("hot_list", entry["read"]["ubus"]["luci.zwrt_ota"])
+        self.assertNotIn("hot_check", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("snapshots_list", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("set_source", entry["write"]["ubus"]["luci.zwrt_ota"])
-        self.assertIn("hot_apply", entry["write"]["ubus"]["luci.zwrt_ota"])
-        self.assertIn("hot_apply_all", entry["write"]["ubus"]["luci.zwrt_ota"])
-        self.assertIn("hot_rollback", entry["write"]["ubus"]["luci.zwrt_ota"])
+        self.assertNotIn("hot_apply", entry["write"]["ubus"]["luci.zwrt_ota"])
+        self.assertNotIn("hot_apply_all", entry["write"]["ubus"]["luci.zwrt_ota"])
+        self.assertNotIn("hot_rollback", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("snapshot_create", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("snapshot_restore", entry["write"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("snapshot_delete", entry["write"]["ubus"]["luci.zwrt_ota"])
@@ -71,7 +71,7 @@ class PackageContractTests(unittest.TestCase):
         makefile = (REPO / "Makefile").read_text(encoding="utf-8")
         for needle in (
             "PKG_NAME:=luci-app-zwrt-ota",
-            "PKG_VERSION:=1.8.1",
+            "PKG_VERSION:=2.0.0",
             "PKGARCH:=all",
             "/usr/sbin/zwrt-ota",
             "$(LN) zwrt-ota $(1)/usr/sbin/ap3000m-ota",
@@ -106,8 +106,11 @@ class PackageContractTests(unittest.TestCase):
             self.assertNotIn("#e6e6e6", text)
         self.assertIn(".ota-page", css_text)
         self.assertIn("--ota-bg", css_text)
-        self.assertIn(".ota-hot-head", css_text)
-        self.assertIn(".ota-hot-verbox", css_text)
+        self.assertIn(".ota-store-banner", css_text)
+        self.assertNotIn("callHotApply", js_text)
+        self.assertNotIn("buildHotUpdateSection", js_text)
+        self.assertIn("admin/zwrt-store#hot", js_text)
+        self.assertIn("has_store", js_text)
 
         if NODE:
             res = subprocess.run([NODE, "--check", str(js_path)], text=True, capture_output=True)
@@ -435,294 +438,54 @@ cmd_ui_status
         self.assertIn("auto_check", data)
         self.assertIn("asset_match", data)
 
-    def _build_plugin_tarball(self, out_path: Path, top_dir: str, files: dict, extra_entry=None):
-        import io
-        import tarfile
-
-        with tarfile.open(out_path, "w:gz") as tf:
-            for rel, content in files.items():
-                raw = content.encode("utf-8") if isinstance(content, str) else content
-                info = tarfile.TarInfo(name=f"{top_dir}/{rel}")
-                info.size = len(raw)
-                info.mode = 0o755 if (rel.startswith("root/usr/bin/") or rel.startswith("root/usr/sbin/") or rel.startswith("root/etc/uci-defaults/")) else 0o644
-                tf.addfile(info, io.BytesIO(raw))
-            if extra_entry:
-                name, raw = extra_entry
-                info = tarfile.TarInfo(name=name)
-                info.size = len(raw)
-                tf.addfile(info, io.BytesIO(raw))
-
-    def test_hot_update_list_check_apply_config_protection_and_rollback(self):
-        sr = self.root / "sysroot"
-        # Seed v1.0.0 installed zwrt-dash + user config + opkg metadata + cache file
-        for rel, body in {
-            "www/luci-static/resources/view/zwrt-dash/overview.js": "// v1.0.0\n",
-            "usr/share/rpcd/ucode/zwrt-dash.uc": "version: '1.0.0'\n",
-            "etc/config/zwrt_dash": "config alias 'my_user'\n\toption name 'KEEP_ME'\n",
-            "usr/lib/opkg/info/luci-app-zwrt-dash.control": "Package: luci-app-zwrt-dash\nVersion: 1.0.0-1\n",
-            "tmp/luci-indexcache": "stale\n",
-        }.items():
-            fp = sr / rel
-            fp.parent.mkdir(parents=True, exist_ok=True)
-            fp.write_text(body, encoding="utf-8")
-
-        tar_v2 = self.root / "dash-v2.tar.gz"
-        self._build_plugin_tarball(
-            tar_v2,
-            "luci-app-zwrt-dash-2.0.0",
-            {
-                "Makefile": "PKG_NAME:=luci-app-zwrt-dash\nPKG_VERSION:=2.0.0\n",
-                "htdocs/luci-static/resources/view/zwrt-dash/overview.js": "// v2.0.0\n",
-                "htdocs/luci-static/resources/zwrt_dash/fmt.js": "// new module v2\n",
-                "root/usr/share/rpcd/ucode/zwrt-dash.uc": "version: '2.0.0'\n",
-                "root/usr/share/luci/menu.d/luci-app-zwrt-dash.json": '{"admin/status/dashboard":{"title":"ZWRT"}}\n',
-                "root/etc/config/zwrt_dash": "config prefs 'ui'\n\toption unit 'default_should_not_overwrite'\n",
-                "root/etc/uci-defaults/95-zwrt-dash": "#!/bin/sh\nexit 0\n",
-            },
-        )
-
-        # Also test theme ucode/ template mapping
-        (sr / "www/luci-static/zwrt").mkdir(parents=True, exist_ok=True)
-        (sr / "www/luci-static/zwrt/cascade.css").write_text("/* v1 */\n", encoding="utf-8")
-        tar_theme = self.root / "theme-v111.tar.gz"
-        self._build_plugin_tarball(
-            tar_theme,
-            "luci-theme-zwrt-1.1.1",
-            {
-                "Makefile": "PKG_NAME:=luci-theme-zwrt\nPKG_VERSION:=1.1.1\n",
-                "htdocs/luci-static/zwrt/cascade.css": "/* v1.1.1 */\n",
-                "ucode/template/themes/zwrt/header.ut": "<!-- v1.1.1 -->\n",
-            },
-        )
-
-        res = self.shell(
-            f'''
-command -v flock >/dev/null 2>&1 || flock() {{ return 0; }}
-HOT_ROOT="{sr.as_posix()}"
-HOT_STATE_DIR="$HOT_ROOT/etc/zwrt-ota-hotplug"
-HOT_CACHE_FILE="$TASK_TMP/hot-check.json"
-curl() {{
-    local dest="" url=""
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            -o) shift; dest="$1" ;;
-            http*) url="$1" ;;
-        esac
-        shift
-    done
-    case "$url" in
-        *api.github.com/repos/AA9skillz-BN/luci-app-zwrt-dash/releases/latest)
-            printf '{{"tag_name":"v2.0.0","published_at":"2026-12-07T00:00:00Z","name":"v2.0.0 release"}}\n'
-            return 0 ;;
-        *api.github.com/repos/AA9skillz-BN/luci-theme-zwrt/releases/latest)
-            printf '{{"tag_name":"v1.1.1","published_at":"2026-12-07T00:00:00Z","name":"v1.1.1 release"}}\n'
-            return 0 ;;
-        *api.github.com/*)
-            printf '{{"tag_name":"v1.0.0","published_at":"2026-12-06T00:00:00Z","name":"v1.0.0"}}\n'
-            return 0 ;;
-        *luci-app-zwrt-dash*v2.0.0.tar.gz)
-            cp "{tar_v2.as_posix()}" "$dest"
-            return 0 ;;
-        *luci-theme-zwrt*v1.1.1.tar.gz)
-            cp "{tar_theme.as_posix()}" "$dest"
-            return 0 ;;
-        *) return 1 ;;
-    esac
-}}
-
-L0=$(cmd_hot_list)
-printf '%s\n' "$L0" > "$TASK_TMP/l0.json"
-C1=$(cmd_hot_check --channel release)
-printf '%s\n' "$C1" > "$TASK_TMP/c1.json"
-A1=$(cmd_hot_apply zwrt-dash --ref v2.0.0)
-printf '%s\n' "$A1" > "$TASK_TMP/a1.json"
-L1=$(cmd_hot_list)
-printf '%s\n' "$L1" > "$TASK_TMP/l1.json"
-AT=$(cmd_hot_apply zwrt --ref v1.1.1)
-printf '%s\n' "$AT" > "$TASK_TMP/at.json"
-RB=$(cmd_hot_rollback zwrt-dash)
-printf '%s\n' "$RB" > "$TASK_TMP/rb.json"
-L2=$(cmd_hot_list)
-printf '%s\n' "$L2" > "$TASK_TMP/l2.json"
-''',
+    def test_v200_hot_cli_passthrough_and_ui_migration_notice(self):
+        # 1) ui-status reports has_store=true when store menu exists, false otherwise
+        menu_mock = self.root / "luci-app-zwrt-store.json"
+        menu_mock.write_text("{}", encoding="utf-8")
+        res_has = self.shell(
+            f'ZWRT_OTA_STORE_MENU="{menu_mock.as_posix()}"\ncmd_ui_status\n',
             API_JSON="[]",
         )
-        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(res_has.returncode, 0, res_has.stderr)
+        self.assertIs(json.loads(res_has.stdout).get("has_store"), True)
 
-        l0 = json.loads((self.root / "l0.json").read_text(encoding="utf-8"))
-        by_id = {p["id"]: p for p in l0["plugins"]}
-        for expected_id in ("zwrt-dash", "zwrt", "zwrt-ota", "zwrt-fancontrol", "zwrt-turboacc",
-                            "zwrt-wizard", "zwrt-behav", "zwrt-files", "zwrt-pbr", "zwrt-ai"):
-            self.assertIn(expected_id, by_id)
-        d0 = by_id["zwrt-dash"]
-        self.assertTrue(d0["installed"])
-        self.assertEqual(d0["local_version"], "v1.0.0")
-        self.assertEqual(d0["local_source"], "firmware")
-
-        c1 = json.loads((self.root / "c1.json").read_text(encoding="utf-8"))
-        dc1 = {p["id"]: p for p in c1["plugins"]}["zwrt-dash"]
-        self.assertTrue(dc1["has_update"])
-        self.assertEqual(dc1["remote_version"], "v2.0.0")
-
-        a1 = json.loads((self.root / "a1.json").read_text(encoding="utf-8"))
-        self.assertTrue(a1["ok"])
-        self.assertEqual(a1["version"], "v2.0.0")
-        self.assertTrue(a1["has_backup"])
-        self.assertTrue(a1["rpcd_changed"])
-
-        l1 = json.loads((self.root / "l1.json").read_text(encoding="utf-8"))
-        d1 = {p["id"]: p for p in l1["plugins"]}["zwrt-dash"]
-        self.assertEqual(d1["local_version"], "v2.0.0")
-        self.assertEqual(d1["local_source"], "hot")
-        self.assertFalse(d1["has_update"])
-        self.assertTrue(d1["has_backup"])
-
-        # Theme ucode/ mapping verified (and frontend-only update does NOT trigger rpcd reload)
-        at = json.loads((self.root / "at.json").read_text(encoding="utf-8"))
-        self.assertTrue(at["ok"])
-        self.assertFalse(at["rpcd_changed"])
-        self.assertEqual((sr / "usr/share/ucode/luci/template/themes/zwrt/header.ut").read_text(encoding="utf-8"), "<!-- v1.1.1 -->\n")
-
-        # Rollback restored v1.0.0, removed added fmt.js, and NEVER touched user /etc/config/zwrt_dash
-        rb = json.loads((self.root / "rb.json").read_text(encoding="utf-8"))
-        self.assertTrue(rb["ok"])
-        self.assertEqual(rb["restored_version"], "v1.0.0")
-        self.assertEqual((sr / "www/luci-static/resources/view/zwrt-dash/overview.js").read_text(encoding="utf-8"), "// v1.0.0\n")
-        self.assertFalse((sr / "www/luci-static/resources/zwrt_dash/fmt.js").exists())
-        self.assertIn("KEEP_ME", (sr / "etc/config/zwrt_dash").read_text(encoding="utf-8"))
-        self.assertFalse((sr / "tmp/luci-indexcache").exists())
-
-    def test_hot_update_rejects_traversal_wrong_pkg_bad_json_and_bad_sh(self):
-        sr = self.root / "sysroot_sec"
-        (sr / "www/luci-static/resources/view/zwrt-dash").mkdir(parents=True, exist_ok=True)
-        orig = sr / "www/luci-static/resources/view/zwrt-dash/overview.js"
-        orig.write_text("// untouched\n", encoding="utf-8")
-
-        cases = [
-            ("traversal", {"Makefile": "PKG_NAME:=luci-app-zwrt-dash\n"}, ("../evil.txt", b"pwn"), "路径穿越"),
-            ("wrong_pkg", {"Makefile": "PKG_NAME:=luci-app-other\n", "htdocs/luci-static/resources/view/zwrt-dash/overview.js": "// bad"}, None, "Makefile"),
-            ("bad_json", {"Makefile": "PKG_NAME:=luci-app-zwrt-dash\n", "root/usr/share/luci/menu.d/luci-app-zwrt-dash.json": "{broken"}, None, "JSON"),
-            ("bad_sh", {"Makefile": "PKG_NAME:=luci-app-zwrt-dash\n", "root/etc/uci-defaults/95-zwrt-dash": "#!/bin/sh\nif then\n"}, None, "Shell"),
-        ]
-
-        for label, files, extra, expect_err in cases:
-            with self.subTest(case=label):
-                tb = self.root / f"{label}.tar.gz"
-                self._build_plugin_tarball(tb, "pkg-top", files, extra_entry=extra)
-                res = self.shell(
-                    f'''
-command -v flock >/dev/null 2>&1 || flock() {{ return 0; }}
-HOT_ROOT="{sr.as_posix()}"
-HOT_STATE_DIR="$HOT_ROOT/etc/zwrt-ota-hotplug"
-curl() {{
-    local dest=""
-    while [ "$#" -gt 0 ]; do
-        [ "$1" = "-o" ] && {{ shift; dest="$1"; }}
-        shift
-    done
-    cp "{tb.as_posix()}" "$dest"
-    return 0
-}}
-cmd_hot_apply zwrt-dash --ref v9.9.9
-''',
-                    API_JSON="[]",
-                )
-                self.assertNotEqual(res.returncode, 0)
-                parsed = json.loads(res.stdout)
-                self.assertFalse(parsed["ok"])
-                self.assertIn(expect_err, parsed["error"], f"{label}: {parsed}")
-                self.assertEqual(orig.read_text(encoding="utf-8"), "// untouched\n")
-
-    def test_hot_update_ucode_module_and_script_validation(self):
-        """ES modules under /usr/share/ucode/ validate via -cmodule -o /dev/null (no ./uc.out leak)."""
-        sr = self.root / "sysroot_ucmod"
-        (sr / "www/luci-static/zwrt").mkdir(parents=True, exist_ok=True)
-        (sr / "www/luci-static/zwrt/cascade.css").write_text("/* old */\n", encoding="utf-8")
-
-        tb_ok = self.root / "theme-ucmod-ok.tar.gz"
-        self._build_plugin_tarball(
-            tb_ok,
-            "luci-theme-zwrt-2.5.0",
-            {
-                "Makefile": "PKG_NAME:=luci-theme-zwrt\nPKG_VERSION:=2.5.0\n",
-                "htdocs/luci-static/zwrt/cascade.css": "/* 2.5.0 */\n",
-                "root/usr/share/ucode/luci/zwrt/config.uc": "function x() { return 1; }\nexport { x };\n",
-                "root/usr/share/rpcd/ucode/zwrt-theme.uc": "return { ok: true };\n",
-            },
-        )
-        tb_bad = self.root / "theme-ucmod-bad.tar.gz"
-        self._build_plugin_tarball(
-            tb_bad,
-            "luci-theme-zwrt-2.5.1",
-            {
-                "Makefile": "PKG_NAME:=luci-theme-zwrt\nPKG_VERSION:=2.5.1\n",
-                "root/usr/share/ucode/luci/zwrt/config.uc": "BROKEN_SYNTAX\n",
-            },
-        )
-
-        # Fake ucode enforcing real ucode semantics: `export` requires `-cmodule`, `return` requires `-c`, and `-o /dev/null` is mandatory
-        fake_bin = self.root / "fake_ucode_bin"
-        fake_bin.mkdir(exist_ok=True)
-        fake_uc = fake_bin / "ucode"
-        fake_uc.write_text(
-            """#!/bin/sh
-mode=""
-out=""
-src=""
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -c) mode="script" ;;
-        -cmodule) mode="module" ;;
-        -L) shift ;;
-        -o) shift; out="$1" ;;
-        -*) ;;
-        *) src="$1" ;;
-    esac
-    shift
-done
-[ -n "$out" ] || { echo "missing -o /dev/null" >&2; exit 2; }
-grep -q "BROKEN_SYNTAX" "$src" && exit 255
-if grep -q "^export " "$src"; then
-    [ "$mode" = "module" ] && exit 0 || exit 255
-fi
-if grep -q "^return " "$src"; then
-    [ "$mode" = "script" ] && exit 0 || exit 255
-fi
-exit 0
-""",
-            encoding="utf-8",
-        )
-        fake_uc.chmod(0o755)
-
-        res = self.shell(
-            f'''
-export PATH="{fake_bin.as_posix()}:$PATH"
-command -v flock >/dev/null 2>&1 || flock() {{ return 0; }}
-HOT_ROOT="{sr.as_posix()}"
-HOT_STATE_DIR="$HOT_ROOT/etc/zwrt-ota-hotplug"
-TAR_CUR="{tb_ok.as_posix()}"
-curl() {{
-    local dest=""
-    while [ "$#" -gt 0 ]; do
-        [ "$1" = "-o" ] && {{ shift; dest="$1"; }}
-        shift
-    done
-    cp "$TAR_CUR" "$dest"
-    return 0
-}}
-cmd_hot_apply zwrt --ref v2.5.0 > "$TASK_TMP/ok.json"
-TAR_CUR="{tb_bad.as_posix()}"
-cmd_hot_apply zwrt --ref v2.5.1 > "$TASK_TMP/bad.json" || true
-''',
+        res_no = self.shell(
+            f'ZWRT_OTA_STORE_MENU="{(self.root / "missing.json").as_posix()}"\ncmd_ui_status\n',
             API_JSON="[]",
         )
-        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        ok_res = json.loads((self.root / "ok.json").read_text(encoding="utf-8"))
-        self.assertTrue(ok_res["ok"], ok_res)
-        bad_res = json.loads((self.root / "bad.json").read_text(encoding="utf-8"))
-        self.assertFalse(bad_res["ok"], bad_res)
-        self.assertIn("ucode 语法校验失败", bad_res["error"])
-        self.assertFalse((self.root / "uc.out").exists())
+        self.assertEqual(res_no.returncode, 0, res_no.stderr)
+        self.assertIs(json.loads(res_no.stdout).get("has_store"), False)
+
+        # 2) CLI hot-* forwards to ZWRT_OTA_STORE_BIN when executable
+        fake_store = write_lf(
+            self.root / "fake-zwrt-store",
+            '#!/bin/sh\nprintf \'{"ok":true,"forwarded":true,"args":"%s"}\\n\' "$*"\n',
+        )
+        fake_store.chmod(0o755)
+        env_fwd = os.environ.copy()
+        env_fwd["ZWRT_OTA_STORE_BIN"] = fake_store.as_posix()
+        fwd = subprocess.run(["sh", str(OTA_BIN), "hot-check", "--channel", "release"], env=env_fwd, capture_output=True, text=True)
+        self.assertEqual(fwd.returncode, 0, fwd.stderr + fwd.stdout)
+        fwd_json = json.loads(fwd.stdout)
+        self.assertTrue(fwd_json["forwarded"])
+        self.assertEqual(fwd_json["args"], "hot-check --channel release")
+
+        # 3) CLI hot-* returns structured migration JSON when store binary is absent
+        env_abs = os.environ.copy()
+        env_abs["ZWRT_OTA_STORE_BIN"] = (self.root / "no-such-store").as_posix()
+        ab = subprocess.run(["sh", str(OTA_BIN), "hot-list"], env=env_abs, capture_output=True, text=True)
+        self.assertNotEqual(ab.returncode, 0)
+        ab_json = json.loads(ab.stdout)
+        self.assertFalse(ab_json["ok"])
+        self.assertTrue(ab_json.get("migrated"))
+        self.assertEqual(ab_json.get("target"), "luci-app-zwrt-store")
+
+        # 4) Engine no longer bundles ZWRT_HOT_PLUGINS or hot_apply in ucode RPCD
+        cli_txt = OTA_BIN.read_text(encoding="utf-8")
+        self.assertNotIn("ZWRT_HOT_PLUGINS=", cli_txt)
+        uc_txt = (REPO / "root/usr/share/rpcd/ucode/zwrt-ota.uc").read_text(encoding="utf-8")
+        self.assertNotIn("hot_apply", uc_txt)
+        self.assertNotIn("hot_list", uc_txt)
 
     def test_uci_defaults_migration_is_idempotent_and_cleans_legacy_cron(self):
         script_src = (REPO / "root/etc/uci-defaults/99-zwrt-ota").read_text(encoding="utf-8")
@@ -955,13 +718,6 @@ output = '{"ok":true,"can_proceed":true,"blocked_count":0,"warn_count":0,"checks
 assert(api.preflight.call({ args: { tag: 'ZWRT-test', mode: 'custom' } }).can_proceed == true);
 assert(api.preflight.call({ args: { tag: 'bad;tag', mode: 'custom' } }).error != null);
 
-output = '{"ok":true,"checked_at":0,"channel":"release","updates_count":1,"plugins":[]}';
-let before_hl = length(calls);
-assert(api.hot_list.call().ok == true);
-assert(length(calls) == before_hl + 1);
-/* Second hot_list hits cache without spawning zwrt-ota */
-assert(api.hot_list.call().ok == true);
-assert(length(calls) == before_hl + 1);
 /* plugins scan caches and invalidates on save_keep */
 output = '[{"id":"fm350","installed":true,"selected":true}]';
 let before_pl = length(calls);
@@ -972,22 +728,7 @@ assert(length(calls) == before_pl + 1);
 assert(api.save_keep.call({ args: { mode: 'custom', items: ['fm350'] } }).ok == true);
 assert(length(api.plugins.call().plugins) == 1);
 assert(length(calls) == before_pl + 2);
-output = '{"ok":true,"checked_at":0,"channel":"release","updates_count":1,"plugins":[]}';
-assert(api.hot_check.call({ args: { id: '', channel: 'release' } }).ok == true);
-assert(api.hot_check.call({ args: { id: 'bad;id', channel: 'release' } }).ok == false);
-assert(api.hot_check.call({ args: { id: '', channel: 'bad;ch' } }).ok == false);
-output = '{"ok":true,"started":true,"id":"zwrt-dash"}';
-assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2.0.0', channel: 'release' } }).started == true);
-assert(api.hot_apply.call({ args: { id: 'zwrt-dash;id', ref: 'v2.0.0', channel: 'release' } }).ok == false);
-assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2;id', channel: 'release' } }).ok == false);
-output = '{"ok":true,"started":true,"id":"zwrt-files"}';
-assert(api.hot_apply.call({ args: { id: 'zwrt-files', ref: 'v1.0.0', channel: 'release' } }).started == true);
-output = '{"ok":true,"started":true,"total":2}';
-assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash,zwrt,zwrt-wizard,zwrt-behav,zwrt-files,zwrt-pbr,zwrt-ai', channel: 'release' } }).started == true);
-assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash,bad;id', channel: 'release' } }).ok == false);
-output = '{"ok":true,"started":true,"id":"zwrt-dash"}';
-assert(api.hot_rollback.call({ args: { id: 'zwrt-dash' } }).started == true);
-assert(api.hot_rollback.call({ args: { id: 'bad' } }).ok == false);
+assert(api.hot_list == null && api.hot_apply == null && api.hot_rollback == null);
 output = '{"ok":true,"dir":"/etc/zwrt-ota-backups","total_kb":12,"snapshots":[]}';
 assert(api.snapshots_list.call().ok == true);
 output = '{"ok":true,"name":"config-manual-20261218.tar.gz","size_bytes":4096}';
@@ -1006,10 +747,6 @@ assert(api.download.call(req).error != null);
 assert(api.check.call().error != null);
 assert(api.set_source.call({ args: { repo: 'a/b', tag_prefix: '', asset_match: '' } }).error != null);
 assert(api.save_keep.call({ args: { mode: 'custom', items: ['fm350'] } }).error != null);
-assert(api.hot_check.call({ args: { id: '', channel: 'release' } }).ok == false);
-assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2.0.0', channel: 'release' } }).ok == false);
-assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash', channel: 'release' } }).ok == false);
-assert(api.hot_rollback.call({ args: { id: 'zwrt-dash' } }).ok == false);
 assert(length(calls) == count);
 
 is_enabled = '1';
@@ -1029,53 +766,10 @@ print('zwrt-ota rpc verified\\n');
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("zwrt-ota rpc verified", result.stdout)
 
-    def test_real_ucode_module_and_staged_import_syntax_check(self):
-        """Real ucode binary accepts export modules (-cmodule) & staged -L imports and rejects broken syntax."""
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            stage_lib = t / "pkg/root/usr/share/ucode"
-            (stage_lib / "luci/zwrt").mkdir(parents=True)
-            mod_ok = stage_lib / "luci/zwrt/config.uc"
-            write_lf(mod_ok, "function hi() { return 'ok'; }\nexport { hi };\n")
-            mod_bad = stage_lib / "luci/zwrt/bad.uc"
-            write_lf(mod_bad, "export function broken( {\n")
-            rpcd = t / "pkg/root/usr/share/rpcd/ucode/test.uc"
-            rpcd.parent.mkdir(parents=True)
-            write_lf(rpcd, "import { hi } from 'luci.zwrt.config';\nreturn { test: { call: function() { return hi(); } } };\n")
-
-            cli_src = re.sub(r'^main "\$@"\s*$', "", (REPO / "root/usr/sbin/zwrt-ota").read_text(encoding="utf-8"), flags=re.M)
-            lib_sh = t / "zwrt-ota-lib.sh"
-            write_lf(lib_sh, cli_src)
-            runner = t / "run.sh"
-            write_lf(
-                runner,
-                f"""#!/bin/sh
-set -eu
-cd "{t.as_posix()}"
-. "{lib_sh.as_posix()}"
-hot_check_ucode_syntax "{mod_ok.as_posix()}" "usr/share/ucode/luci/zwrt/config.uc" "{stage_lib.as_posix()}"
-hot_check_ucode_syntax "{rpcd.as_posix()}" "usr/share/rpcd/ucode/test.uc" "{stage_lib.as_posix()}"
-if hot_check_ucode_syntax "{mod_bad.as_posix()}" "usr/share/ucode/luci/zwrt/bad.uc" "{stage_lib.as_posix()}"; then
-    echo "expected broken module to fail" >&2
-    exit 1
-fi
-[ ! -e "{(t / 'uc.out').as_posix()}" ] || {{ echo "leaked uc.out" >&2; exit 1; }}
-echo "real ucode module check ok"
-""",
-            )
-            env = os.environ.copy()
-            env["PATH"] = f"{Path(UCODE).parent}:{env.get('PATH', '')}"
-            res = subprocess.run(["sh", str(runner)], text=True, capture_output=True, env=env)
-            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-            self.assertIn("real ucode module check ok", res.stdout)
-
     def test_release_notes_and_compact_density_contracts(self):
-        cli = (REPO / "root/usr/sbin/zwrt-ota").read_text(encoding="utf-8")
-        self.assertIn("notes_full", cli)
-        self.assertIn("html_url", cli)
         js = (REPO / "htdocs/luci-static/resources/view/zwrt-ota/overview.js").read_text(encoding="utf-8")
-        self.assertIn("openReleaseNotesModal", js)
-        self.assertIn("renderReleaseMarkdown", js)
+        self.assertIn("openFirmwareNotesModal", js)
+        self.assertIn("renderMarkdownNodes", js)
         css = (REPO / "htdocs/luci-static/resources/view/zwrt-ota/overview.css").read_text(encoding="utf-8")
         self.assertIn('html[data-density="compact"]', css)
         self.assertIn(".ota-notes-body", css)

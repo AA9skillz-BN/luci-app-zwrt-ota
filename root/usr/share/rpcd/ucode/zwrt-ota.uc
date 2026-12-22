@@ -9,9 +9,7 @@ const POST_SCRIPT = '/etc/zwrt-ota-post.sh';
 const POST_LOG = '/etc/zwrt-ota-post.log';
 const CACHE_FILE = '/tmp/zwrt-ota-check.json';
 const PLUGINS_CACHE_FILE = '/tmp/zwrt-ota-plugins-cache.json';
-const HOTLIST_CACHE_FILE = '/tmp/zwrt-ota-hotlist-cache.json';
 const PLUGINS_CACHE_TTL = 120;
-const HOTLIST_CACHE_TTL = 30;
 const MAX_SCRIPT_BYTES = 32768;
 
 function run(args) {
@@ -57,15 +55,6 @@ function valid_channel_token(v) {
 	return type(v) == 'string' && (v == '' || (length(v) <= 96 && match(v, /^[A-Za-z0-9._-]+$/)));
 }
 
-function valid_hot_id(id) {
-	return id == 'zwrt-dash' || id == 'zwrt' || id == 'zwrt-ota' || id == 'zwrt-fancontrol' || id == 'zwrt-turboacc'
-		|| id == 'zwrt-wizard' || id == 'zwrt-behav' || id == 'zwrt-files' || id == 'zwrt-pbr' || id == 'zwrt-ai';
-}
-
-function valid_hot_channel(ch) {
-	return ch == '' || ch == 'release' || ch == 'main';
-}
-
 function valid_snapshot_name(n) {
 	return type(n) == 'string' && length(n) > 7 && length(n) <= 128 &&
 		match(n, /^[A-Za-z0-9._-]+\.tar\.gz$/) && index(n, '..') < 0;
@@ -100,13 +89,6 @@ function plugins_cache_sig() {
 		+ ':' + path_mtime('/etc/apk/world');
 }
 
-function hotlist_cache_sig() {
-	return '' + path_mtime('/tmp/zwrt-ota-hot-op.json')
-		+ ':' + path_mtime('/tmp/zwrt-ota-hot-check.json')
-		+ ':' + path_mtime('/etc/zwrt-ota-hotplug')
-		+ ':' + path_mtime('/usr/lib/opkg/status');
-}
-
 function read_json_cache(file, ttl, sig) {
 	let raw = readfile(file);
 	if (!raw)
@@ -129,7 +111,6 @@ function write_json_cache(file, sig, data) {
 
 function invalidate_read_caches() {
 	unlink(PLUGINS_CACHE_FILE);
-	unlink(HOTLIST_CACHE_FILE);
 }
 
 function current_version() {
@@ -399,115 +380,6 @@ return {
 				if (!enabled())
 					return { error: 'OTA 页面操作已关闭' };
 				return run_with_temp_script('script-dryrun', req.args.content ?? '');
-			}
-		},
-
-		hot_list: {
-			call: function() {
-				let sig = hotlist_cache_sig();
-				let cached = read_json_cache(HOTLIST_CACHE_FILE, HOTLIST_CACHE_TTL, sig);
-				if (cached && type(cached) == 'object')
-					return cached;
-				let r = run('hot-list');
-				let parsed = parse_json(r.output, null);
-				if (!parsed)
-					return { ok: false, error: trim(r.output) || '无法读取 ZWRT 插件状态', plugins: [] };
-				if (!(parsed.operation && parsed.operation.state == 'running'))
-					write_json_cache(HOTLIST_CACHE_FILE, sig, parsed);
-				return parsed;
-			}
-		},
-
-		hot_check: {
-			args: { id: '', channel: '' },
-			call: function(req) {
-				if (!enabled())
-					return { ok: false, error: 'OTA 页面操作已关闭' };
-				let id = req.args.id ?? '';
-				let ch = req.args.channel ?? 'release';
-				if (id != '' && !valid_hot_id(id))
-					return { ok: false, error: '未知插件标识' };
-				if (!valid_hot_channel(ch))
-					return { ok: false, error: '非法渠道参数' };
-				unlink(HOTLIST_CACHE_FILE);
-				let args = 'hot-check' + (id ? ' --id ' + id : '') + (ch ? ' --channel ' + ch : '');
-				let r = run(args);
-				let parsed = parse_json(r.output, null);
-				if (!parsed)
-					return { ok: false, error: trim(r.output) || '插件检查无有效返回', plugins: [] };
-				return parsed;
-			}
-		},
-
-		hot_apply: {
-			args: { id: '', ref: '', channel: '' },
-			call: function(req) {
-				if (!enabled())
-					return { ok: false, error: 'OTA 页面操作已关闭' };
-				let id = req.args.id ?? '';
-				let ref = trim(req.args.ref ?? '');
-				let ch = req.args.channel ?? 'release';
-				if (!valid_hot_id(id))
-					return { ok: false, error: '非法或不支持的插件标识' };
-				if (ref != '' && !valid_tag(ref))
-					return { ok: false, error: '目标版本标签格式无效' };
-				if (!valid_hot_channel(ch))
-					return { ok: false, error: '非法渠道参数' };
-				invalidate_read_caches();
-				let args = 'hot-apply --background ' + id + (ref ? ' --ref ' + ref : '') + (ch ? ' --channel ' + ch : '');
-				let r = run(args);
-				let parsed = parse_json(r.output, null);
-				if (!parsed)
-					return { ok: false, error: trim(r.output) || '插件热更新启动失败' };
-				return parsed;
-			}
-		},
-
-		hot_apply_all: {
-			args: { ids: '', channel: '' },
-			call: function(req) {
-				if (!enabled())
-					return { ok: false, error: 'OTA 页面操作已关闭' };
-				let ids_raw = trim(req.args.ids ?? '');
-				let ch = req.args.channel ?? 'release';
-				if (!valid_hot_channel(ch))
-					return { ok: false, error: '非法渠道参数' };
-				let clean = [];
-				if (ids_raw != '') {
-					let parts = split(ids_raw, ',');
-					for (let i = 0; i < length(parts); i++) {
-						let tok = trim(parts[i]);
-						if (tok == '') continue;
-						if (!valid_hot_id(tok))
-							return { ok: false, error: '包含非法插件标识' };
-						push(clean, tok);
-					}
-				}
-				invalidate_read_caches();
-				let ids_arg = length(clean) > 0 ? (' --ids ' + join(',', clean)) : '';
-				let args = 'hot-apply-all --background' + (ch ? ' --channel ' + ch : '') + ids_arg;
-				let r = run(args);
-				let parsed = parse_json(r.output, null);
-				if (!parsed)
-					return { ok: false, error: trim(r.output) || '批量热更新启动失败' };
-				return parsed;
-			}
-		},
-
-		hot_rollback: {
-			args: { id: '' },
-			call: function(req) {
-				if (!enabled())
-					return { ok: false, error: 'OTA 页面操作已关闭' };
-				let id = req.args.id ?? '';
-				if (!valid_hot_id(id))
-					return { ok: false, error: '非法或不支持的插件标识' };
-				invalidate_read_caches();
-				let r = run('hot-rollback --background ' + id);
-				let parsed = parse_json(r.output, null);
-				if (!parsed)
-					return { ok: false, error: trim(r.output) || '插件回滚启动失败' };
-				return parsed;
 			}
 		},
 

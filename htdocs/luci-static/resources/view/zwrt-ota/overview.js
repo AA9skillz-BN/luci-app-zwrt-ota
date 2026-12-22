@@ -18,11 +18,6 @@ var callScriptGet = rpc.declare({ object: 'luci.zwrt_ota', method: 'script_get',
 var callScriptSave = rpc.declare({ object: 'luci.zwrt_ota', method: 'script_save', params: [ 'enabled', 'content' ], expect: {} });
 var callScriptCheck = rpc.declare({ object: 'luci.zwrt_ota', method: 'script_check', params: [ 'content' ], expect: {} });
 var callScriptDryrun = rpc.declare({ object: 'luci.zwrt_ota', method: 'script_dryrun', params: [ 'content' ], expect: {} });
-var callHotList = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_list', expect: {} });
-var callHotCheck = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_check', params: [ 'id', 'channel' ], expect: {} });
-var callHotApply = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_apply', params: [ 'id', 'ref', 'channel' ], expect: {} });
-var callHotApplyAll = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_apply_all', params: [ 'ids', 'channel' ], expect: {} });
-var callHotRollback = rpc.declare({ object: 'luci.zwrt_ota', method: 'hot_rollback', params: [ 'id' ], expect: {} });
 var callDeleteImage = rpc.declare({ object: 'luci.zwrt_ota', method: 'delete_image', params: [ 'tag' ], expect: {} });
 var callMirrorTest = rpc.declare({ object: 'luci.zwrt_ota', method: 'mirror_test', expect: {} });
 var callSnapshotsList = rpc.declare({ object: 'luci.zwrt_ota', method: 'snapshots_list', expect: {} });
@@ -131,7 +126,7 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
-var OTA_ASSET_VER = '1.8.0';
+var OTA_ASSET_VER = '2.0.0';
 
 function downloadLocalBackup() {
 	var sid = (typeof rpc !== 'undefined' && typeof rpc.getSessionID === 'function') ? rpc.getSessionID() : '';
@@ -396,26 +391,12 @@ function writeOtaCache(patch) {
 			ts: Date.now(),
 			st: patch.st !== undefined ? patch.st : (prev.st || null),
 			plugins: patch.plugins !== undefined ? patch.plugins : (prev.plugins || null),
-			script: patch.script !== undefined ? patch.script : (prev.script || null),
-			hot: patch.hot !== undefined ? patch.hot : (prev.hot || null)
+			script: patch.script !== undefined ? patch.script : (prev.script || null)
 		};
 		if (next.st)
 			sessionStorage.setItem(OTA_CACHE_KEY, JSON.stringify(next));
 	} catch (e) {}
 }
-
-var HOT_PLUGIN_ICONS = {
-	'zwrt-dash': '◫',
-	'zwrt': '✦',
-	'zwrt-ota': '⚡',
-	'zwrt-fancontrol': '❖',
-	'zwrt-turboacc': '≫',
-	'zwrt-wizard': '✧',
-	'zwrt-behav': '⏱',
-	'zwrt-files': '▤',
-	'zwrt-pbr': '⇶',
-	'zwrt-ai': '◈'
-};
 
 function loadStylesheet() {
 	var base = (typeof L !== 'undefined' && typeof L.resource === 'function')
@@ -1508,552 +1489,6 @@ function updateHeroBanner(hero, st, latest, flags, pct, prefix) {
 	hero.btnRunPreflight.disabled = flags.disabled || flags.running;
 }
 
-function buildHotUpdateSection(initialHot, onCountChange) {
-	var data = (initialHot && Array.isArray(initialHot.plugins))
-		? initialHot
-		: { ok: true, checked_at: 0, channel: 'release', updates_count: 0, plugins: [], operation: null };
-	var channel = data.channel === 'main' ? 'main' : 'release';
-	var busyId = '';
-	var opRunning = !!(data.operation && data.operation.state === 'running');
-	var lastOpAt = (data.operation && data.operation.updated_at) || 0;
-	var pollTimer = null;
-	var checking = false;
-	var pageDisabled = false;
-
-	var summaryPill = E('span', { 'class': 'ota-pill' }, '免刷机 · 免重启');
-	var filterMode = 'all';
-	var btnFilterAll = E('button', { 'type': 'button', 'class': 'ota-seg-btn is-active' }, '全部');
-	var btnFilterUpd = E('button', { 'type': 'button', 'class': 'ota-seg-btn' }, '可更新');
-	var btnRel = E('button', { 'type': 'button', 'class': 'ota-seg-btn' }, '正式版 Release');
-	var btnMain = E('button', { 'type': 'button', 'class': 'ota-seg-btn' }, '开发主干 main');
-	var btnCheck = E('button', { 'type': 'button', 'class': 'ota-btn ota-btn-sm' }, '检查插件更新');
-	var btnApplyAll = E('button', { 'type': 'button', 'class': 'ota-btn ota-btn-primary ota-btn-sm', 'style': 'display:none' }, '一键热更新全部');
-	var banner = E('div', { 'class': 'ota-banner', 'style': 'display:none;margin-bottom:12px' }, '');
-	var grid = E('div', { 'class': 'ota-hot-grid' }, '');
-	var footNote = E('div', { 'class': 'ota-hot-foot' },
-		'热更新在后台异步执行，仅覆盖纯脚本插件文件并自动跳过现有 /etc/config/* 用户配置；每次更新前自动备份旧版并校验语法，支持一键回滚。');
-
-	function setBanner(text, kind, showReload) {
-		banner.innerHTML = '';
-		if (!text) {
-			banner.style.display = 'none';
-			return;
-		}
-		banner.style.display = 'flex';
-		banner.className = 'ota-banner ota-hot-banner' + (kind === 'err' ? ' is-err' : (kind === 'warn' ? ' is-warn' : ' is-ok'));
-		banner.appendChild(E('span', { 'style': 'flex:1;min-width:0' }, text));
-		if (showReload) {
-			var relBtn = E('button', {
-				'type': 'button',
-				'class': 'ota-btn ota-btn-sm ota-btn-primary',
-				'click': function() { window.location.reload(); }
-			}, '立即刷新页面');
-			banner.appendChild(relBtn);
-		}
-	}
-
-	function syncChannelButtons() {
-		btnRel.classList.toggle('is-active', channel === 'release');
-		btnMain.classList.toggle('is-active', channel === 'main');
-	}
-
-	function stopHotPoll() {
-		if (pollTimer) {
-			clearInterval(pollTimer);
-			pollTimer = null;
-		}
-	}
-
-	function applyOperationSnapshot(op) {
-		if (!op || !op.state) return;
-		if (op.state === 'running') {
-			opRunning = true;
-			busyId = op.current_id || 'batch';
-			setBanner(op.message || '后台热更新任务执行中…', 'warn', false);
-			return;
-		}
-		if (op.updated_at && op.updated_at <= lastOpAt && !opRunning)
-			return;
-		lastOpAt = op.updated_at || Date.now();
-		opRunning = false;
-		busyId = '';
-		stopHotPoll();
-		if (op.state === 'completed') {
-			setBanner('✓ ' + (op.message || '插件热更新完成'), 'ok', !!op.need_reload);
-		} else if (op.state === 'failed') {
-			setBanner(op.message || '后台热更新任务失败', 'err', !!op.need_reload);
-		}
-	}
-
-	function startHotPoll() {
-		stopHotPoll();
-		var errStreak = 0;
-		pollTimer = setInterval(function() {
-			callHotList().then(function(fresh) {
-				errStreak = 0;
-				if (!fresh || !Array.isArray(fresh.plugins)) return;
-				data = fresh;
-				applyOperationSnapshot(fresh.operation);
-				render();
-			}).catch(function() {
-				// Tolerate brief rpcd reload gap without falsely reporting failure
-				errStreak++;
-				if (errStreak >= 12) {
-					opRunning = false;
-					busyId = '';
-					stopHotPoll();
-					setBanner('与路由器通信短暂中断（可能正在重载 rpcd），请刷新页面确认最新状态。', 'warn', true);
-					render();
-				}
-			});
-		}, 1500);
-	}
-
-	function applyOne(plugin) {
-		var targetRef = plugin.remote_ref || (channel === 'main' ? 'main' : '');
-		var verHint = plugin.remote_version || (channel === 'main' ? 'main 最新提交' : '最新正式版');
-		openSimpleConfirmModal(
-			(plugin.installed ? '确认热更新：' : '确认热安装：') + plugin.name,
-			'将在路由器后台从 ' + plugin.repo + ' 拉取 ' + verHint + '，执行 JSON/Shell 语法预检并自动创建旧版回滚备份后覆盖安装，全程不触碰 /etc/config/* 用户配置，无需重启路由器。',
-			'完成后会自动清理 LuCI 缓存并安全重载 rpcd；若更新的是主题或 OTA 页面本身，刷新浏览器即可看到新版界面。',
-			plugin.installed ? '开始热更新' : '开始热安装',
-			false
-		).then(function(ok) {
-			if (!ok) return;
-			opRunning = true;
-			busyId = plugin.id;
-			setBanner('正在启动后台热更新：' + plugin.name + '（' + verHint + '）…', 'warn', false);
-			render();
-			callHotApply(plugin.id, targetRef, channel).then(function(res) {
-				if (!res || !res.ok) {
-					opRunning = false;
-					busyId = '';
-					setBanner((plugin.name || plugin.id) + ' 热更新启动失败：' + ((res && res.error) || '未收到有效响应'), 'err', false);
-					render();
-					return;
-				}
-				if (res.started) {
-					setBanner('正在下载、校验并热更新 ' + plugin.name + '…', 'warn', false);
-					startHotPoll();
-				} else {
-					opRunning = false;
-					busyId = '';
-					setBanner('✓ ' + (res.message || (plugin.name + ' 热更新完成')), 'ok', plugin.id === 'zwrt' || plugin.id === 'zwrt-ota');
-					callHotList().then(function(fresh) { if (fresh && Array.isArray(fresh.plugins)) data = fresh; render(); });
-				}
-			}).catch(function(err) {
-				opRunning = false;
-				busyId = '';
-				setBanner((plugin.name || plugin.id) + ' 热更新异常：' + err, 'err', false);
-				render();
-			});
-		});
-	}
-
-	function rollbackOne(plugin) {
-		openSimpleConfirmModal(
-			'确认回滚：' + plugin.name,
-			'即将把 ' + plugin.name + ' 恢复至热更新前的版本' + (plugin.backup_version ? '（' + plugin.backup_version + '）' : '') + '，并自动清理本次新增文件与缓存。',
-			'回滚过程不修改用户配置文件，无需重启路由器。',
-			'确认回滚',
-			true
-		).then(function(ok) {
-			if (!ok) return;
-			opRunning = true;
-			busyId = plugin.id;
-			setBanner('正在后台回滚 ' + plugin.name + '…', 'warn', false);
-			render();
-			callHotRollback(plugin.id).then(function(res) {
-				if (!res || !res.ok) {
-					opRunning = false;
-					busyId = '';
-					setBanner(plugin.name + ' 回滚失败：' + ((res && res.error) || '未收到有效响应'), 'err', false);
-					render();
-					return;
-				}
-				if (res.started) {
-					startHotPoll();
-				} else {
-					opRunning = false;
-					busyId = '';
-					setBanner('✓ ' + (res.message || (plugin.name + ' 已回滚')), 'ok', plugin.id === 'zwrt' || plugin.id === 'zwrt-ota');
-					callHotList().then(function(fresh) { if (fresh && Array.isArray(fresh.plugins)) data = fresh; render(); });
-				}
-			}).catch(function(err) {
-				opRunning = false;
-				busyId = '';
-				setBanner(plugin.name + ' 回滚异常：' + err, 'err', false);
-				render();
-			});
-		});
-	}
-
-	function renderInlineMd(text) {
-		var nodes = [];
-		var re = /(`[^`]+`|\*\*[^*]+\*\*)/g;
-		var last = 0, m;
-		while ((m = re.exec(text)) !== null) {
-			if (m.index > last)
-				nodes.push(text.slice(last, m.index));
-			var tok = m[0];
-			if (tok.charAt(0) === '`')
-				nodes.push(E('code', { 'class': 'ota-notes-code' }, tok.slice(1, -1)));
-			else
-				nodes.push(E('strong', {}, tok.slice(2, -2)));
-			last = re.lastIndex;
-		}
-		if (last < text.length)
-			nodes.push(text.slice(last));
-		return nodes;
-	}
-
-	function renderReleaseMarkdown(raw) {
-		var lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
-		var out = [];
-		var listEl = null;
-		function flushList() {
-			if (listEl) {
-				out.push(listEl);
-				listEl = null;
-			}
-		}
-		lines.forEach(function(line) {
-			var trimmed = line.trim();
-			if (!trimmed) {
-				flushList();
-				return;
-			}
-			var hm = trimmed.match(/^#{1,4}\s+(.+)$/);
-			if (hm) {
-				flushList();
-				out.push(E('h5', { 'class': 'ota-notes-h' }, renderInlineMd(hm[1])));
-				return;
-			}
-			var bm = trimmed.match(/^(?:[-*]|\d+\.)\s+(.+)$/);
-			if (bm) {
-				if (!listEl)
-					listEl = E('ul', { 'class': 'ota-notes-ul' }, []);
-				listEl.appendChild(E('li', {}, renderInlineMd(bm[1])));
-				return;
-			}
-			flushList();
-			out.push(E('p', { 'class': 'ota-notes-p' }, renderInlineMd(trimmed)));
-		});
-		flushList();
-		return out.length ? out : [E('p', { 'class': 'ota-notes-p' }, '暂无详细更新日志。')];
-	}
-
-	function openReleaseNotesModal(plugin) {
-		var rawNotes = plugin.notes_full || plugin.notes || '';
-		var metaNodes = [];
-		if (plugin.installed && plugin.local_version)
-			metaNodes.push(E('span', { 'class': 'ota-chip' }, '当前 ' + plugin.local_version));
-		if (plugin.remote_version)
-			metaNodes.push(E('span', { 'class': 'ota-chip is-hot-new' }, '远端 ' + plugin.remote_version));
-		if (plugin.published_at)
-			metaNodes.push(E('span', { 'class': 'ota-notes-date' }, '发布于 ' + String(plugin.published_at).replace('T', ' ').replace('Z', ' UTC')));
-
-		var footBtns = [];
-		if (plugin.html_url && /^https:\/\/github\.com\//.test(plugin.html_url)) {
-			footBtns.push(E('a', {
-				'class': 'ota-btn ota-btn-sm',
-				'href': plugin.html_url,
-				'target': '_blank',
-				'rel': 'noreferrer'
-			}, '在 GitHub 查看'));
-		}
-		footBtns.push(E('button', {
-			'type': 'button',
-			'class': 'ota-btn ota-btn-sm',
-			'click': function() { ui.hideModal(); }
-		}, '关闭'));
-		if (plugin.has_update && !pageDisabled && !(checking || opRunning || !!busyId)) {
-			footBtns.push(E('button', {
-				'type': 'button',
-				'class': 'ota-btn ota-btn-sm ota-btn-primary',
-				'click': function() {
-					ui.hideModal();
-					applyOne(plugin);
-				}
-			}, '立即热更新'));
-		}
-
-		ui.showModal((plugin.name || plugin.id) + ' · 更新日志', [
-			E('div', { 'class': 'ota-notes-modal' }, [
-				E('div', { 'class': 'ota-notes-meta' }, metaNodes),
-				E('div', { 'class': 'ota-notes-body' }, renderReleaseMarkdown(rawNotes)),
-				E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px;margin-top:14px' }, footBtns)
-			])
-		]);
-	}
-
-	function render() {
-		syncChannelButtons();
-		var list = (data && Array.isArray(data.plugins)) ? data.plugins : [];
-		var updatable = list.filter(function(p) { return p.installed && p.has_update; });
-		var anyBusy = checking || opRunning || !!busyId;
-
-		btnCheck.disabled = pageDisabled || anyBusy;
-		btnCheck.textContent = checking ? '检查中…' : '检查插件更新';
-		btnRel.disabled = pageDisabled || anyBusy;
-		btnMain.disabled = pageDisabled || anyBusy;
-
-		if (updatable.length > 0) {
-			summaryPill.className = 'ota-pill is-update';
-			summaryPill.textContent = updatable.length + ' 个插件可热更新';
-			btnApplyAll.style.display = '';
-			btnApplyAll.disabled = pageDisabled || anyBusy;
-			btnApplyAll.textContent = '一键热更新全部 (' + updatable.length + ')';
-		} else if (data.checked_at > 0) {
-			summaryPill.className = 'ota-pill is-ok';
-			summaryPill.textContent = '已检查 · 全部最新';
-			btnApplyAll.style.display = 'none';
-		} else {
-			summaryPill.className = 'ota-pill';
-			summaryPill.textContent = '免刷机 · 免重启';
-			btnApplyAll.style.display = 'none';
-		}
-
-		if (typeof onCountChange === 'function')
-			onCountChange(updatable.length, data.checked_at > 0);
-
-		grid.innerHTML = '';
-		var shownList = (filterMode === 'updatable')
-			? list.filter(function(p) { return p.installed && p.has_update; })
-			: list;
-		if (shownList.length === 0 && filterMode === 'updatable') {
-			grid.appendChild(E('div', { 'class': 'ota-img-empty' }, '当前没有待更新的插件（可切换至「全部」查看全部 5 个组件）'));
-		}
-		shownList.forEach(function(p) {
-			var isThisBusy = busyId === p.id;
-			var stPill;
-			if (!p.installed) {
-				stPill = E('span', { 'class': 'ota-pill' }, '未安装');
-			} else if (p.error) {
-				stPill = E('span', { 'class': 'ota-pill is-warn', 'title': p.error }, '检查失败');
-			} else if (p.has_update) {
-				stPill = E('span', { 'class': 'ota-pill is-update' }, '可热更新');
-			} else if (p.remote_version) {
-				stPill = E('span', { 'class': 'ota-pill is-ok' }, '已是最新');
-			} else {
-				stPill = E('span', { 'class': 'ota-pill' }, '待检查');
-			}
-
-			var verNodes = [];
-			if (p.installed) {
-				verNodes.push(E('div', { 'class': 'ota-hot-vercol' }, [
-					E('span', { 'class': 'ota-hot-verlbl' }, '当前版本'),
-					E('div', { 'class': 'ota-hot-verval' }, [
-						E('span', { 'class': 'ota-chip' }, p.local_version || '未知'),
-						E('span', { 'class': 'ota-hot-src ' + (p.local_source === 'hot' ? 'is-hot' : '') },
-							p.local_source === 'hot' ? '已热更' : '固件内置')
-					])
-				]));
-			}
-			if (p.remote_version) {
-				if (p.installed)
-					verNodes.push(E('span', { 'class': 'ota-hot-arrow' }, '→'));
-				verNodes.push(E('div', { 'class': 'ota-hot-vercol' }, [
-					E('span', { 'class': 'ota-hot-verlbl' }, channel === 'main' ? '远端主干' : '最新正式版'),
-					E('div', { 'class': 'ota-hot-verval' }, [
-						E('span', { 'class': 'ota-chip' + (p.has_update ? ' is-hot-new' : '') }, p.remote_version)
-					])
-				]));
-			}
-
-			var actBtns = [];
-			if (p.notes_full || p.notes) {
-				var btnNotes = E('button', {
-					'type': 'button',
-					'class': 'ota-btn ota-btn-sm',
-					'title': '查看该版本的完整更新日志'
-				}, '日志');
-				btnNotes.addEventListener('click', function() { openReleaseNotesModal(p); });
-				actBtns.push(btnNotes);
-			}
-			var btnGo = E('button', {
-				'type': 'button',
-				'class': 'ota-btn ota-btn-sm' + (p.has_update ? ' ota-btn-primary' : ''),
-				'disabled': (pageDisabled || anyBusy) ? 'disabled' : null
-			}, isThisBusy ? '处理中…' : (p.installed ? (p.has_update ? '立即热更新' : '同步覆盖') : '热安装'));
-			btnGo.addEventListener('click', function() { applyOne(p); });
-			actBtns.push(btnGo);
-
-			if (p.has_backup) {
-				var btnRb = E('button', {
-					'type': 'button',
-					'class': 'ota-btn ota-btn-sm ota-btn-warn',
-					'title': p.backup_version ? ('回滚至 ' + p.backup_version) : '回滚至热更新前版本',
-					'disabled': (pageDisabled || anyBusy) ? 'disabled' : null
-				}, '回滚');
-				btnRb.addEventListener('click', function() { rollbackOne(p); });
-				actBtns.push(btnRb);
-			}
-
-			var glyph = HOT_PLUGIN_ICONS[p.id] || '◈';
-			var bodyChildren = [
-				E('div', { 'class': 'ota-hot-desc' }, p.desc || '')
-			];
-			if (verNodes.length > 0)
-				bodyChildren.push(E('div', { 'class': 'ota-hot-verbox' }, verNodes));
-			if (p.notes) {
-				var notesEl = E('div', { 'class': 'ota-hot-notes is-clickable', 'title': '点击查看完整更新日志' }, p.notes);
-				notesEl.addEventListener('click', function() { openReleaseNotesModal(p); });
-				bodyChildren.push(notesEl);
-			}
-
-			var cardItem = E('div', {
-				'class': 'ota-hot-item' + (p.has_update ? ' is-update' : '') + (!p.installed ? ' is-uninstalled' : '')
-			}, [
-				E('div', { 'class': 'ota-hot-head' }, [
-					E('div', { 'class': 'ota-hot-ident' }, [
-						E('span', { 'class': 'ota-hot-icon' + (p.has_update ? ' is-update' : (p.installed ? ' is-ok' : '')) }, glyph),
-						E('div', { 'style': 'min-width:0' }, [
-							E('div', { 'class': 'ota-hot-name' }, p.name),
-							E('div', { 'class': 'ota-hot-pkg' }, p.pkg)
-						])
-					]),
-					stPill
-				]),
-				E('div', { 'class': 'ota-hot-body' }, bodyChildren),
-				E('div', { 'class': 'ota-hot-actions' }, [
-					E('span', { 'class': 'ota-hot-time', 'title': p.repo }, p.updated_at ? ('热更于 ' + fmtTime(p.updated_at)) : p.repo),
-					E('div', { 'class': 'ota-hot-btns' }, actBtns)
-				])
-			]);
-			grid.appendChild(cardItem);
-		});
-	}
-
-	function runCheck() {
-		checking = true;
-		setBanner('正在通过 api.github.com 检查 5 个 ZWRT 插件最新' + (channel === 'main' ? ' main 分支提交' : '正式版 Release') + '…', 'warn', false);
-		render();
-		callHotCheck('', channel).then(function(res) {
-			checking = false;
-			if (!res || !res.ok || !Array.isArray(res.plugins)) {
-				setBanner('插件检查失败：' + ((res && res.error) || '未收到有效响应'), 'err', false);
-				render();
-				return;
-			}
-			data = res;
-			var cnt = Number(res.updates_count || 0);
-			setBanner(cnt > 0
-				? ('检查完成：发现 ' + cnt + ' 个 ZWRT 插件可免重启热更新。')
-				: '检查完成：所有已安装的 ZWRT 插件均已是最新版本。', 'ok', false);
-			render();
-		}).catch(function(err) {
-			checking = false;
-			setBanner('插件检查异常：' + err, 'err', false);
-			render();
-		});
-	}
-
-	btnFilterAll.addEventListener('click', function() {
-		filterMode = 'all';
-		btnFilterAll.classList.add('is-active');
-		btnFilterUpd.classList.remove('is-active');
-		render();
-	});
-	btnFilterUpd.addEventListener('click', function() {
-		filterMode = 'updatable';
-		btnFilterUpd.classList.add('is-active');
-		btnFilterAll.classList.remove('is-active');
-		render();
-	});
-	btnRel.addEventListener('click', function() {
-		if (channel === 'release') return;
-		channel = 'release';
-		runCheck();
-	});
-	btnMain.addEventListener('click', function() {
-		if (channel === 'main') return;
-		channel = 'main';
-		runCheck();
-	});
-	btnCheck.addEventListener('click', runCheck);
-
-	btnApplyAll.addEventListener('click', function() {
-		var targets = (data.plugins || []).filter(function(p) { return p.installed && p.has_update; });
-		if (!targets.length) return;
-		openSimpleConfirmModal(
-			'确认一键热更新 ' + targets.length + ' 个插件',
-			'将在路由器后台依次热更新：' + targets.map(function(p) { return p.name + ' (' + p.remote_version + ')'; }).join('、') + '。',
-			'每个插件都会单独执行语法预检与旧版备份，全部完成后统一重载一次 rpcd，不阻塞浏览器且无需重启路由器。',
-			'全部热更新',
-			false
-		).then(function(ok) {
-			if (!ok) return;
-			opRunning = true;
-			busyId = 'batch';
-			setBanner('正在启动批量热更新（共 ' + targets.length + ' 个插件）…', 'warn', false);
-			render();
-			var idsCsv = targets.map(function(p) { return p.id; }).join(',');
-			callHotApplyAll(idsCsv, channel).then(function(res) {
-				if (!res || !res.ok || !res.started) {
-					opRunning = false;
-					busyId = '';
-					setBanner('批量热更新启动失败：' + ((res && res.error) || '未收到有效响应'), 'err', false);
-					render();
-					return;
-				}
-				startHotPoll();
-			}).catch(function(err) {
-				opRunning = false;
-				busyId = '';
-				setBanner('批量热更新异常：' + err, 'err', false);
-				render();
-			});
-		});
-	});
-
-	var card = E('div', { 'class': 'ota-card' }, [
-		E('div', { 'class': 'ota-sec-head' }, [
-			E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
-				E('h3', { 'class': 'ota-sec-title' }, '⚡ ZWRT 插件在线热更新'),
-				summaryPill
-			]),
-			E('div', { 'class': 'ota-hot-head-ctrl' }, [
-				E('div', { 'class': 'ota-seg' }, [ btnFilterAll, btnFilterUpd ]),
-				E('div', { 'class': 'ota-seg' }, [ btnRel, btnMain ]),
-				btnApplyAll,
-				btnCheck
-			])
-		]),
-		banner,
-		grid,
-		footNote
-	]);
-
-	if (opRunning) {
-		applyOperationSnapshot(data.operation);
-		startHotPoll();
-	}
-	render();
-
-	return {
-		card: card,
-		setDisabled: function(flag) {
-			var next = !!flag;
-			if (pageDisabled !== next) {
-				pageDisabled = next;
-				render();
-			}
-		},
-		updateData: function(fresh) {
-			if (!fresh || !Array.isArray(fresh.plugins))
-				return;
-			data = fresh;
-			channel = (data.channel === 'main') ? 'main' : 'release';
-			if (data.operation && data.operation.state === 'running') {
-				applyOperationSnapshot(data.operation);
-				startHotPoll();
-			}
-			render();
-		}
-	};
-}
-
 return view.extend({
 	load: function() {
 		var cached = readOtaCache();
@@ -2062,11 +1497,11 @@ return view.extend({
 				cached.st,
 				cached.plugins || { plugins: [] },
 				cached.script || { enabled: false, content: '', last_log: '' },
-				cached.hot || { ok: true, checked_at: 0, channel: 'release', updates_count: 0, plugins: [] },
-				true
+				true,
+				false
 			]);
 		}
-		/* 首次冷进入仅等待轻量状态与脚本元数据，插件扫描与热更新列表异步回填，避免首屏卡顿 */
+		/* 首次冷进入仅等待轻量状态与脚本元数据，插件扫描异步回填 */
 		return Promise.all([
 			callStatus(),
 			callScriptGet().catch(function() { return { enabled: false, content: '', last_log: '' }; })
@@ -2076,7 +1511,6 @@ return view.extend({
 				res[0],
 				{ plugins: [] },
 				res[1],
-				{ ok: true, checked_at: 0, channel: 'release', updates_count: 0, plugins: [] },
 				false,
 				true
 			];
@@ -2087,8 +1521,8 @@ return view.extend({
 		loadStylesheet();
 
 		var st = (loaded && loaded[0]) || {};
-		var fromCache = !!(loaded && loaded[4]);
-		var needDeferred = !!(loaded && loaded[5]);
+		var fromCache = !!(loaded && loaded[3]);
+		var needDeferred = !!(loaded && loaded[4]);
 		var state = {
 			plugins: (loaded && loaded[1] && loaded[1].plugins) || [],
 			script: (loaded && loaded[2]) || { enabled: false, content: '', last_log: '' },
@@ -2108,21 +1542,23 @@ return view.extend({
 		var pipeline = buildPipelineSection();
 		var summaryKeepVal = E('strong', {}, modeLabel(state.keepMode));
 		var summaryImgVal = E('strong', {}, '0 个');
-		var summaryHotVal = E('strong', {}, '免重启热更');
-		var tabHotBadge = E('span', { 'class': 'ota-tab-badge', 'style': 'display:none' }, '');
-
-		var hotUpdate = buildHotUpdateSection(loaded && loaded[3], function(cnt, checked) {
-			if (cnt > 0) {
-				tabHotBadge.textContent = String(cnt);
-				tabHotBadge.style.display = '';
-				summaryHotVal.textContent = cnt + ' 个可更新';
-				summaryHotVal.className = 'is-accent';
+		var storeBanner = E('div', { 'class': 'ota-store-banner' }, []);
+		function renderStoreBanner(hasStore) {
+			storeBanner.innerHTML = '';
+			if (hasStore) {
+				var storeHref = (typeof L !== 'undefined' && typeof L.url === 'function')
+					? (L.url('admin/zwrt-store') + '#hot')
+					: '/cgi-bin/luci/admin/zwrt-store#hot';
+				storeBanner.appendChild(E('div', { 'class': 'ota-store-banner-text' },
+					'一键 OTA 现专注整机系统固件更新；12 个 ZWRT 组件免重启热更新已迁至独立应用「ZWRT 商店」。'));
+				storeBanner.appendChild(E('a', { 'class': 'ota-store-banner-link', 'href': storeHref },
+					'插件热更新已迁至 ZWRT 商店 →'));
 			} else {
-				tabHotBadge.style.display = 'none';
-				summaryHotVal.textContent = checked ? '全部最新' : '免重启热更';
-				summaryHotVal.className = '';
+				storeBanner.appendChild(E('div', { 'class': 'ota-store-banner-text' },
+					'插件热更新已迁至独立应用「ZWRT 商店」（luci-app-zwrt-store），当前固件尚未内置该应用，请升级新版固件获取完整商店与组件热更新体验。'));
 			}
-		});
+		}
+		renderStoreBanner(!!st.has_store);
 		var bottom = buildBottomSection(st);
 		var backup = buildCustomBackupSection(state, {
 			onModeUpdated: function(mode) {
@@ -2375,7 +1811,7 @@ return view.extend({
 			};
 			var pct = updatePipelineView(pipeline, st, latest, flags, dlSpeedText);
 			updateHeroBanner(hero, st, latest, flags, pct, prefix);
-			hotUpdate.setDisabled(disabled || running);
+			renderStoreBanner(!!st.has_store);
 			backup.updateModeIndicators();
 			renderHeroSub();
 			rebuildRollback(running, disabled);
@@ -2550,12 +1986,6 @@ return view.extend({
 			}).catch(function() {});
 		}
 		if (fromCache || needDeferred) {
-			callHotList().then(function(hl) {
-				if (hl && Array.isArray(hl.plugins)) {
-					writeOtaCache({ hot: hl });
-					hotUpdate.updateData(hl);
-				}
-			}).catch(function() {});
 			callPlugins().then(function(pl) {
 				if (pl && Array.isArray(pl.plugins)) {
 					state.plugins = pl.plugins;
@@ -2565,11 +1995,10 @@ return view.extend({
 			}).catch(function() {});
 		}
 
-		/* ---- Clean 3-Tab Shell (Firmware / Hot-Update / Backup & Settings) ---- */
+		/* ---- Clean 2-Tab Shell (Firmware / Backup & Settings) ---- */
 		var hashTab = (window.location.hash || '').replace(/^#/, '');
-		var activeTab = (hashTab === 'hot' || hashTab === 'settings') ? hashTab : 'firmware';
+		var activeTab = (hashTab === 'settings') ? 'settings' : 'firmware';
 		var tabBtnFw = E('button', { 'type': 'button', 'class': 'ota-tab-btn is-active', 'role': 'tab', 'aria-selected': 'true' }, '固件升级');
-		var tabBtnHot = E('button', { 'type': 'button', 'class': 'ota-tab-btn', 'role': 'tab', 'aria-selected': 'false' }, [ '组件热更新', tabHotBadge ]);
 		var tabBtnCfg = E('button', { 'type': 'button', 'class': 'ota-tab-btn', 'role': 'tab', 'aria-selected': 'false' }, '备份与设置');
 
 		var fwMainCard = E('div', { 'class': 'ota-card ota-fw-main' }, [
@@ -2585,10 +2014,6 @@ return view.extend({
 			E('button', { 'type': 'button', 'class': 'ota-sum-item', 'click': function() { switchMainTab('settings'); } }, [
 				E('span', { 'class': 'ota-sum-lbl' }, '本地镜像'),
 				summaryImgVal
-			]),
-			E('button', { 'type': 'button', 'class': 'ota-sum-item', 'click': function() { switchMainTab('hot'); } }, [
-				E('span', { 'class': 'ota-sum-lbl' }, '组件热更新'),
-				summaryHotVal
 			])
 		]);
 
@@ -2596,9 +2021,6 @@ return view.extend({
 			fwMainCard,
 			pipeline.card,
 			summaryStrip
-		]);
-		var paneHot = E('div', { 'class': 'ota-pane', 'style': 'display:none' }, [
-			hotUpdate.card
 		]);
 		var snapshots = buildSnapshotsSection(setMsg);
 		var paneCfg = E('div', { 'class': 'ota-pane', 'style': 'display:none' }, [
@@ -2615,7 +2037,6 @@ return view.extend({
 			} catch (e) {}
 			var map = [
 				['firmware', tabBtnFw, paneFw],
-				['hot', tabBtnHot, paneHot],
 				['settings', tabBtnCfg, paneCfg]
 			];
 			map.forEach(function(item) {
@@ -2629,18 +2050,17 @@ return view.extend({
 		}
 
 		tabBtnFw.addEventListener('click', function() { switchMainTab('firmware'); });
-		tabBtnHot.addEventListener('click', function() { switchMainTab('hot'); });
 		tabBtnCfg.addEventListener('click', function() { switchMainTab('settings'); });
 		if (activeTab !== 'firmware') switchMainTab(activeTab);
 
 		var navBar = E('div', { 'class': 'ota-nav-bar', 'role': 'tablist', 'aria-label': 'OTA 功能分区' }, [
-			E('div', { 'class': 'ota-nav-tabs' }, [ tabBtnFw, tabBtnHot, tabBtnCfg ])
+			E('div', { 'class': 'ota-nav-tabs' }, [ tabBtnFw, tabBtnCfg ])
 		]);
 
 		return E('div', { 'class': 'ota-page' }, [
+			storeBanner,
 			navBar,
 			paneFw,
-			paneHot,
 			paneCfg
 		]);
 	},

@@ -10,8 +10,6 @@
 					"preflight",
 					"script_get",
 					"script_check",
-					"hot_list",
-					"hot_check",
 					"mirror_test",
 					"snapshots_list"
 				]
@@ -32,9 +30,6 @@
 					"save_keep",
 					"script_save",
 					"script_dryrun",
-					"hot_apply",
-					"hot_apply_all",
-					"hot_rollback",
 					"snapshot_create",
 					"snapshot_restore",
 					"snapshot_delete"
