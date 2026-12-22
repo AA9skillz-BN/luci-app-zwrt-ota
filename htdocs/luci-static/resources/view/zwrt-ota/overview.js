@@ -409,7 +409,12 @@ var HOT_PLUGIN_ICONS = {
 	'zwrt': '✦',
 	'zwrt-ota': '⚡',
 	'zwrt-fancontrol': '❖',
-	'zwrt-turboacc': '≫'
+	'zwrt-turboacc': '≫',
+	'zwrt-wizard': '✧',
+	'zwrt-behav': '⏱',
+	'zwrt-files': '▤',
+	'zwrt-pbr': '⇶',
+	'zwrt-ai': '◈'
 };
 
 function loadStylesheet() {

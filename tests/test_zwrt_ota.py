@@ -71,7 +71,7 @@ class PackageContractTests(unittest.TestCase):
         makefile = (REPO / "Makefile").read_text(encoding="utf-8")
         for needle in (
             "PKG_NAME:=luci-app-zwrt-ota",
-            "PKG_VERSION:=1.8.0",
+            "PKG_VERSION:=1.8.1",
             "PKGARCH:=all",
             "/usr/sbin/zwrt-ota",
             "$(LN) zwrt-ota $(1)/usr/sbin/ap3000m-ota",
@@ -550,7 +550,11 @@ printf '%s\n' "$L2" > "$TASK_TMP/l2.json"
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
         l0 = json.loads((self.root / "l0.json").read_text(encoding="utf-8"))
-        d0 = {p["id"]: p for p in l0["plugins"]}["zwrt-dash"]
+        by_id = {p["id"]: p for p in l0["plugins"]}
+        for expected_id in ("zwrt-dash", "zwrt", "zwrt-ota", "zwrt-fancontrol", "zwrt-turboacc",
+                            "zwrt-wizard", "zwrt-behav", "zwrt-files", "zwrt-pbr", "zwrt-ai"):
+            self.assertIn(expected_id, by_id)
+        d0 = by_id["zwrt-dash"]
         self.assertTrue(d0["installed"])
         self.assertEqual(d0["local_version"], "v1.0.0")
         self.assertEqual(d0["local_source"], "firmware")
@@ -976,8 +980,10 @@ output = '{"ok":true,"started":true,"id":"zwrt-dash"}';
 assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2.0.0', channel: 'release' } }).started == true);
 assert(api.hot_apply.call({ args: { id: 'zwrt-dash;id', ref: 'v2.0.0', channel: 'release' } }).ok == false);
 assert(api.hot_apply.call({ args: { id: 'zwrt-dash', ref: 'v2;id', channel: 'release' } }).ok == false);
+output = '{"ok":true,"started":true,"id":"zwrt-files"}';
+assert(api.hot_apply.call({ args: { id: 'zwrt-files', ref: 'v1.0.0', channel: 'release' } }).started == true);
 output = '{"ok":true,"started":true,"total":2}';
-assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash,zwrt', channel: 'release' } }).started == true);
+assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash,zwrt,zwrt-wizard,zwrt-behav,zwrt-files,zwrt-pbr,zwrt-ai', channel: 'release' } }).started == true);
 assert(api.hot_apply_all.call({ args: { ids: 'zwrt-dash,bad;id', channel: 'release' } }).ok == false);
 output = '{"ok":true,"started":true,"id":"zwrt-dash"}';
 assert(api.hot_rollback.call({ args: { id: 'zwrt-dash' } }).started == true);

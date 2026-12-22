@@ -58,7 +58,8 @@ function valid_channel_token(v) {
 }
 
 function valid_hot_id(id) {
-	return id == 'zwrt-dash' || id == 'zwrt' || id == 'zwrt-ota' || id == 'zwrt-fancontrol' || id == 'zwrt-turboacc';
+	return id == 'zwrt-dash' || id == 'zwrt' || id == 'zwrt-ota' || id == 'zwrt-fancontrol' || id == 'zwrt-turboacc'
+		|| id == 'zwrt-wizard' || id == 'zwrt-behav' || id == 'zwrt-files' || id == 'zwrt-pbr' || id == 'zwrt-ai';
 }
 
 function valid_hot_channel(ch) {

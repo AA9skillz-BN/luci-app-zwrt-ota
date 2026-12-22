@@ -1725,11 +1725,16 @@ zwrt|luci-theme-zwrt|ZWRT 极光主题|AA9skillz-BN/luci-theme-zwrt|.|/www/luci-
 zwrt-ota|luci-app-zwrt-ota|ZWRT 在线升级|AA9skillz-BN/luci-app-zwrt-ota|.|/usr/sbin/zwrt-ota|rpcd|多机型固件 OTA 升级、刷前预检与插件热更新引擎
 zwrt-fancontrol|luci-app-zwrt-fancontrol|ZWRT 温控风扇|AA9skillz-BN/luci-app-zwrt-fancontrol|luci-app-zwrt-fancontrol|/usr/bin/zwrt-fand|zwrt-fancontrol|多源温度感知、平滑/阶梯调速曲线与高温保护
 zwrt-turboacc|luci-app-zwrt-turboacc|ZWRT TurboACC|AA9skillz-BN/luci-app-zwrt-turboacc|.|/usr/share/ucode/zwrt_turboacc/core.uc|rpcd|firewall4 硬件/SFE 卸载、FullCone NAT、BBR 与冲突体检
+zwrt-wizard|luci-app-zwrt-wizard|ZWRT 快速向导|AA9skillz-BN/luci-app-zwrt-wizard|.|/www/luci-static/resources/zwrt-wizard/modal.js|rpcd|首启与按需 6 步快速设置向导（双轨安全提交与回滚保护）
+zwrt-behav|luci-app-zwrt-behav|ZWRT 终端管控|AA9skillz-BN/luci-app-zwrt-behav|.|/usr/sbin/zwrt-behav|zwrt-behav|零常驻终端限速（tc HTB）、跨午夜断网时段与流量配额
+zwrt-files|luci-app-zwrt-files|ZWRT 文件与共享|AA9skillz-BN/luci-app-zwrt-files|.|/www/cgi-bin/zwrt-files-io|rpcd|沙箱文件管理器、原生流式上传下载与 ksmbd 内核 SMB3 共享
+zwrt-pbr|luci-app-zwrt-pbr|ZWRT 策略路由|AA9skillz-BN/luci-app-zwrt-pbr|.|/usr/sbin/zwrt-pbr|zwrt-pbr|多上行 nftables fwmark 分流、域名 nftset 与交互式路径追踪
+zwrt-ai|luci-app-zwrt-ai|ZWRT AI 诊断|AA9skillz-BN/luci-app-zwrt-ai|.|/www/luci-static/resources/zwrt-ai/drawer.js|rpcd|零 Python 极薄侧滑 AI 运维抽屉与脱敏诊断快照
 '
 
 hot_valid_id() {
 	case "$1" in
-		zwrt-dash|zwrt|zwrt-ota|zwrt-fancontrol|zwrt-turboacc) return 0 ;;
+		zwrt-dash|zwrt|zwrt-ota|zwrt-fancontrol|zwrt-turboacc|zwrt-wizard|zwrt-behav|zwrt-files|zwrt-pbr|zwrt-ai) return 0 ;;
 		*) return 1 ;;
 	esac
 }
@@ -1922,7 +1927,7 @@ hot_target_mode() {
 	case "$dst_rel" in
 		etc/config/*)
 			printf '0600' ;;
-		usr/sbin/*|usr/bin/*|etc/init.d/*|etc/uci-defaults/*|usr/share/ucode/zwrt_turboacc/main.uc)
+		usr/sbin/*|usr/bin/*|etc/init.d/*|etc/uci-defaults/*|www/cgi-bin/*|usr/share/ucode/zwrt_turboacc/main.uc)
 			printf '0755' ;;
 		*)
 			if [ -x "$src_file" ]; then
@@ -2028,9 +2033,18 @@ hot_reload_runtime() {
 	rm -rf "${HOT_ROOT}/tmp/luci-modulecache" 2>/dev/null || true
 	# Only reload host init services when operating on real root filesystem
 	[ -z "$HOT_ROOT" ] || return 0
-	if [ "$svc" = "zwrt-fancontrol" ] && [ -x /etc/init.d/zwrt-fancontrol ]; then
-		(sleep "$delay"; /etc/init.d/zwrt-fancontrol restart >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
-	fi
+	case "$svc" in
+		zwrt-fancontrol)
+			if [ -x /etc/init.d/zwrt-fancontrol ]; then
+				(sleep "$delay"; /etc/init.d/zwrt-fancontrol restart >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
+			fi
+			;;
+		zwrt-behav|zwrt-pbr)
+			if [ -x "/etc/init.d/$svc" ]; then
+				(sleep "$delay"; "/etc/init.d/$svc" reload >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 9>&- &
+			fi
+			;;
+	esac
 	if [ "$reload_rpcd" = "1" ] && [ -x /etc/init.d/rpcd ]; then
 		# Defer rpcd reload so browser poll receives completed status cleanly first.
 		# Guard against upstream uhttpd-mod-ubus + rpcd SIGHUP deadlock: if uhttpd
