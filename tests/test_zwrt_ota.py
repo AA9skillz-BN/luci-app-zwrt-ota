@@ -71,7 +71,7 @@ class PackageContractTests(unittest.TestCase):
         makefile = (REPO / "Makefile").read_text(encoding="utf-8")
         for needle in (
             "PKG_NAME:=luci-app-zwrt-ota",
-            "PKG_VERSION:=1.7.1",
+            "PKG_VERSION:=1.8.0",
             "PKGARCH:=all",
             "/usr/sbin/zwrt-ota",
             "$(LN) zwrt-ota $(1)/usr/sbin/ap3000m-ota",
@@ -1081,6 +1081,10 @@ echo "real ucode module check ok"
         self.assertIn("callDeleteImage", js)
         self.assertIn("callMirrorTest", js)
         self.assertIn(".ota-reboot-ring", css)
+        self.assertIn(".ota-flash-scene", css)
+        self.assertIn(".ota-flash-steps", css)
+        self.assertIn("ota-pkt-drop", css)
+        self.assertIn("ota-flash-stage", js)
         self.assertIn(".ota-mirror-res", css)
 
 

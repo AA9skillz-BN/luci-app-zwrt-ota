@@ -131,7 +131,7 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
-var OTA_ASSET_VER = '1.7.1';
+var OTA_ASSET_VER = '1.8.0';
 
 function downloadLocalBackup() {
 	var sid = (typeof rpc !== 'undefined' && typeof rpc.getSessionID === 'function') ? rpc.getSessionID() : '';
@@ -249,10 +249,41 @@ function createRebootGuardian() {
 		targetTag = target || '';
 		prefix = tagPrefix || 'ZWRT-';
 
+		var scene = E('div', { 'class': 'ota-flash-scene' });
+		scene.innerHTML =
+			'<svg class="ota-flash-svg" viewBox="0 0 220 124" aria-hidden="true">' +
+			'<defs>' +
+			'<linearGradient id="ota-chassis" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="currentColor" stop-opacity="0.22"/><stop offset="100%" stop-color="currentColor" stop-opacity="0.06"/></linearGradient>' +
+			'<linearGradient id="ota-beam" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="var(--ota-accent, #2563eb)" stop-opacity="0"/><stop offset="55%" stop-color="var(--ota-accent, #2563eb)" stop-opacity="0.85"/><stop offset="100%" stop-color="var(--ota-accent, #2563eb)" stop-opacity="0.15"/></linearGradient>' +
+			'</defs>' +
+			'<rect class="ota-pkt ota-pkt-1" x="106" y="8" width="8" height="14" rx="4" fill="url(#ota-beam)"/>' +
+			'<rect class="ota-pkt ota-pkt-2" x="96" y="4" width="6" height="11" rx="3" fill="url(#ota-beam)"/>' +
+			'<rect class="ota-pkt ota-pkt-3" x="118" y="6" width="6" height="11" rx="3" fill="url(#ota-beam)"/>' +
+			'<ellipse cx="110" cy="112" rx="74" ry="6" fill="currentColor" opacity="0.10"/>' +
+			'<g stroke="currentColor" stroke-width="2.6" stroke-linecap="round" opacity="0.72">' +
+			'<path d="M66 72 L52 34"/><path d="M154 72 L168 34"/>' +
+			'</g>' +
+			'<circle class="ota-ant-tip" cx="52" cy="32" r="3.5" fill="var(--ota-accent, #2563eb)"/>' +
+			'<circle class="ota-ant-tip" cx="168" cy="32" r="3.5" fill="var(--ota-accent, #2563eb)"/>' +
+			'<rect x="40" y="70" width="140" height="36" rx="10" fill="url(#ota-chassis)" stroke="currentColor" stroke-opacity="0.34" stroke-width="1.6"/>' +
+			'<line x1="56" y1="88" x2="112" y2="88" stroke="currentColor" stroke-opacity="0.24" stroke-width="3" stroke-linecap="round"/>' +
+			'<circle class="ota-led ota-led-1" cx="136" cy="88" r="3.2"/>' +
+			'<circle class="ota-led ota-led-2" cx="149" cy="88" r="3.2"/>' +
+			'<circle class="ota-led ota-led-3" cx="162" cy="88" r="3.2"/>' +
+			'</svg>';
+
 		var ring = E('div', { 'class': 'ota-reboot-ring' }, '⟳');
-		var phaseEl = E('div', { 'class': 'ota-reboot-phase' }, '1 / 3 · 正在写入固件闪存，请勿断电…');
-		var subEl = E('div', { 'class': 'ota-reboot-sub' }, '预计耗时 60–120 秒，路由器重启后本页将自动重连并核验版本');
-		var timerEl = E('div', { 'class': 'ota-reboot-timer' }, '已等待 0 秒');
+		var stepNames = ['写入闪存', '系统重启', '探测回连', '版本核验'];
+		var stepEls = stepNames.map(function(lbl, idx) {
+			return E('div', { 'class': 'ota-flash-step' + (idx === 0 ? ' is-active' : '') }, [
+				E('span', { 'class': 'ota-flash-sdot' }, String(idx + 1)),
+				E('span', { 'class': 'ota-flash-slbl' }, lbl)
+			]);
+		});
+		var barFill = E('span', { 'class': 'ota-flash-fill', 'style': 'width:12%' });
+		var phaseEl = E('div', { 'class': 'ota-reboot-phase' }, '1 / 4 · 正在写入固件闪存，请勿断电…');
+		var subEl = E('div', { 'class': 'ota-reboot-sub' }, '预计耗时 60–120 秒，路由器重启后本页将自动探测上线并核验版本');
+		var timerEl = E('div', { 'class': 'ota-reboot-timer' }, '已等待 0 秒 · 预计剩余约 90 秒');
 		var btnReload = E('button', {
 			'type': 'button',
 			'class': 'ota-btn ota-btn-primary',
@@ -265,9 +296,21 @@ function createRebootGuardian() {
 			'click': function() { stop(); ui.hideModal(); }
 		}, '后台等待');
 
+		function setStep(activeIdx, pct) {
+			for (var i = 0; i < stepEls.length; i++) {
+				stepEls[i].classList.toggle('is-done', i < activeIdx);
+				stepEls[i].classList.toggle('is-active', i === activeIdx);
+			}
+			if (pct != null)
+				barFill.style.width = Math.max(8, Math.min(100, pct)) + '%';
+		}
+
 		ui.showModal('正在刷写固件并等待设备重启', [
-			E('div', { 'class': 'ota-reboot-box' }, [
+			E('div', { 'class': 'ota-reboot-box ota-flash-stage' }, [
+				scene,
 				ring,
+				E('div', { 'class': 'ota-flash-steps' }, stepEls),
+				E('div', { 'class': 'ota-flash-bar' }, [ barFill ]),
 				phaseEl,
 				subEl,
 				timerEl,
@@ -277,7 +320,17 @@ function createRebootGuardian() {
 
 		tickTimer = setInterval(function() {
 			var sec = Math.floor((Date.now() - startedAt) / 1000);
-			timerEl.textContent = '已等待 ' + sec + ' 秒' + (sawOffline ? ' · 正在探测路由器上线' : '');
+			var estLeft = Math.max(0, 90 - sec);
+			var estPct = sawOffline ? Math.min(92, 42 + Math.round((sec / 90) * 50)) : Math.min(38, 12 + Math.round((sec / 35) * 26));
+			if (sawOffline && sec >= 35) {
+				setStep(2, estPct);
+				phaseEl.textContent = '3 / 4 · 网络与服务启动中，持续探测后台回连…';
+			} else if (sawOffline) {
+				setStep(1, estPct);
+			} else {
+				barFill.style.width = estPct + '%';
+			}
+			timerEl.textContent = '已等待 ' + sec + ' 秒' + (estLeft > 0 ? (' · 预计剩余约 ' + estLeft + ' 秒') : ' · 正在等待服务就绪');
 		}, 1000);
 
 		timer = setInterval(function() {
@@ -285,17 +338,20 @@ function createRebootGuardian() {
 				if (!s) return;
 				var opState = s.operation && s.operation.state;
 				if (opState === 'flashing') {
-					phaseEl.textContent = '1 / 3 · 正在写入固件闪存并准备重启…';
+					setStep(0, null);
+					phaseEl.textContent = '1 / 4 · 正在写入固件闪存并准备重启…';
 					return;
 				}
 				if (sawOffline || (targetTag && s.current === targetTag)) {
 					stop();
 					var matched = !targetTag || s.current === targetTag;
+					setStep(4, 100);
+					scene.classList.add(matched ? 'is-ok' : 'is-warn');
 					ring.className = 'ota-reboot-ring ' + (matched ? 'is-ok' : 'is-warn');
 					ring.textContent = matched ? '✓' : '!';
 					phaseEl.textContent = matched
-						? ('升级完成 · 当前已运行 ' + shortTag(s.current, prefix))
-						: ('设备已重新上线 · 当前版本 ' + shortTag(s.current, prefix));
+						? ('4 / 4 · 升级完成 · 当前已运行 ' + shortTag(s.current, prefix))
+						: ('4 / 4 · 设备已重新上线 · 当前版本 ' + shortTag(s.current, prefix));
 					subEl.textContent = matched
 						? '路由器已恢复连通并核验为目标版本，点击下方按钮刷新进入新系统。'
 						: '路由器已恢复连通，请刷新页面查看详细升级结果。';
@@ -304,7 +360,8 @@ function createRebootGuardian() {
 				}
 			}).catch(function() {
 				sawOffline = true;
-				phaseEl.textContent = '2 / 3 · 设备正在重启，等待网络恢复…';
+				setStep(1, 45);
+				phaseEl.textContent = '2 / 4 · 设备正在重启，等待网络恢复…';
 				subEl.textContent = '路由器已断开连接进行重启，每 3 秒自动探测上线状态。';
 			});
 		}, 3000);

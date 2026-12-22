@@ -940,6 +940,124 @@ html[data-density="compact"] .ota-hot-actions { padding: 7px 12px; }
 	margin-top: 8px;
 }
 
+/* v1.8.0: Animated SVG Router Flashing Scene & 4-Step Progress Stage */
+.ota-flash-stage {
+	gap: 12px;
+	padding: 12px 10px 6px;
+}
+
+.ota-flash-scene {
+	width: 100%;
+	max-width: 240px;
+	color: var(--ota-text, #0f172a);
+}
+
+.ota-flash-svg {
+	width: 100%;
+	height: auto;
+	display: block;
+}
+
+.ota-pkt {
+	animation: ota-pkt-drop 1.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+.ota-pkt-2 { animation-delay: 0.35s; }
+.ota-pkt-3 { animation-delay: 0.72s; }
+
+.ota-led {
+	fill: var(--ota-accent, #2563eb);
+	animation: ota-led-blink 1.2s ease-in-out infinite;
+}
+.ota-led-2 { animation-delay: 0.25s; }
+.ota-led-3 { animation-delay: 0.5s; }
+
+.ota-flash-scene.is-ok .ota-pkt { animation: none; opacity: 0; }
+.ota-flash-scene.is-ok .ota-led { animation: none; fill: var(--ota-ok, #059669); }
+.ota-flash-scene.is-warn .ota-pkt { animation: none; opacity: 0; }
+.ota-flash-scene.is-warn .ota-led { animation: none; fill: var(--ota-warn, #d97706); }
+
+@keyframes ota-pkt-drop {
+	0% { transform: translateY(0); opacity: 0; }
+	25% { opacity: 1; }
+	100% { transform: translateY(56px); opacity: 0; }
+}
+
+@keyframes ota-led-blink {
+	0%, 100% { opacity: 0.25; }
+	50% { opacity: 1; }
+}
+
+.ota-flash-steps {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 8px;
+	width: 100%;
+	max-width: 440px;
+}
+
+.ota-flash-step {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 4px;
+	font-size: 11.5px;
+	color: var(--ota-muted);
+}
+
+.ota-flash-sdot {
+	width: 22px;
+	height: 22px;
+	border-radius: 50%;
+	display: grid;
+	place-items: center;
+	font-size: 11px;
+	font-weight: 700;
+	border: 1px solid var(--ota-border);
+	background: var(--ota-sub);
+	color: var(--ota-muted);
+	transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.ota-flash-step.is-active {
+	color: var(--ota-accent);
+	font-weight: 650;
+}
+.ota-flash-step.is-active .ota-flash-sdot {
+	background: var(--ota-accent-soft);
+	border-color: var(--ota-accent);
+	color: var(--ota-accent);
+}
+.ota-flash-step.is-done {
+	color: var(--ota-ok);
+}
+.ota-flash-step.is-done .ota-flash-sdot {
+	background: var(--ota-ok-soft);
+	border-color: var(--ota-ok);
+	color: var(--ota-ok);
+}
+
+.ota-flash-bar {
+	width: 100%;
+	max-width: 440px;
+	height: 6px;
+	border-radius: 999px;
+	background: var(--ota-sub);
+	border: 1px solid var(--ota-border);
+	overflow: hidden;
+}
+
+.ota-flash-fill {
+	display: block;
+	height: 100%;
+	border-radius: 999px;
+	background: linear-gradient(90deg, var(--ota-accent, #2563eb), var(--zw-accent-2, #06b6d4));
+	transition: width 0.5s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ota-pkt, .ota-led { animation: none !important; }
+}
+
 /* v1.7.0: Preflight Backup Bloat Top-10 Audit & Core Config Snapshot Drawer */
 .ota-pf-bloat {
 	margin-top: 8px;
