@@ -825,7 +825,9 @@ cmd_pkg_audit() {
 				/^$/ { if (p != "") { printf "%s\t%s\n", p, v; if (u == 1) print p > expf } p = ""; v = ""; u = 0 }
 				END  { if (p != "") { printf "%s\t%s\n", p, v; if (u == 1) print p > expf } }
 			' expf="$tmp_exp" "$stf" > "$tmp_ver"
-			sort -u "$tmp_exp" -o "$tmp_exp" 2>/dev/null || true
+			if [ -s "$tmp_exp" ]; then
+				sort -u "$tmp_exp" > "${tmp_exp}.s" && mv -f "${tmp_exp}.s" "$tmp_exp"
+			fi
 			total_inst=$(wc -l < "$tmp_ver" | tr -d ' ')
 		fi
 		if [ -r "${sr}/rom/usr/lib/opkg/status" ]; then
@@ -929,7 +931,9 @@ build_custom_backup_tar() {
 
 	# 严禁将历史备份目录或易变临时缓存嵌套打进自定义保留包（防止套娃膨胀与无谓耗时）
 	sed -i '\|^etc/zwrt-ota-backups/|d; \|^opt/open-box/data/cache\.db|d; \|^opt/open-box/logs/|d' "$expanded"
-	sort -u "$expanded" -o "$expanded"
+	if [ -s "$expanded" ]; then
+		sort -u "$expanded" > "${expanded}.s" && mv -f "${expanded}.s" "$expanded"
+	fi
 	if [ ! -s "$expanded" ]; then
 		rm -f "$expanded"
 		return 1
@@ -1037,9 +1041,10 @@ ota_parse_last_header() {
 	' "$hdr_file"
 }
 
-ota_api_curl_get() {
+ota_api_curl_get() (
 	local url="$1" prev_etag="${2:-}" out_body="$3" out_hdr="$4"
 	local cfg_f="/tmp/.zwrt-ota-curl.$$" tok
+	trap 'rm -f "${cfg_f:-}"' EXIT INT TERM
 	tok=$(ota_github_token)
 	(
 		umask 077
@@ -1056,10 +1061,10 @@ ota_api_curl_get() {
 	local code="000" rc=0
 	code=$(curl -sSL --connect-timeout 8 --max-time 30 -K "$cfg_f" -D "$out_hdr" -o "$out_body" -w '%{http_code}' "$url" 2>/dev/null) || rc=$?
 	rm -f "$cfg_f"
-	[ "$rc" -eq 0 ] || { printf '000'; return "$rc"; }
+	[ "$rc" -eq 0 ] || { printf '000'; exit "$rc"; }
 	printf '%s' "$code"
-	return 0
-}
+	exit 0
+)
 
 fetch_api() (
 	local page=1 batch all='[]' count url r

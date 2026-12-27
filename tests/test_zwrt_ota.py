@@ -781,13 +781,15 @@ cmd_preflight --mode custom
         self.assertEqual(up_rows[0]["status"], "warn")
         self.assertEqual(pf["user_installed_count"], 2)
 
-        # opkg mode pkg-audit
+        # opkg mode pkg-audit (unsorted + duplicate entries -> portable sort without trailing -o)
         sr_opkg = self.root / "sr-opkg"
         (sr_opkg / "usr/lib/opkg").mkdir(parents=True)
         (sr_opkg / "rom/usr/lib/opkg").mkdir(parents=True)
         write_lf(
             sr_opkg / "usr/lib/opkg/status",
             "Package: busybox\nVersion: 1.36\nStatus: install user installed\n\n"
+            "Package: zpkg\nVersion: 1.0\nStatus: install user installed\n\n"
+            "Package: htop\nVersion: 3.3.0\nStatus: install user installed\n\n"
             "Package: htop\nVersion: 3.3.0\nStatus: install user installed\n\n"
             "Package: kmod-tun\nVersion: 6.6\nStatus: install user installed\n\n",
         )
@@ -795,8 +797,13 @@ cmd_preflight --mode custom
         r_po = self.shell('cmd_pkg_audit', ZWRT_OTA_SYSROOT=sr_opkg.as_posix())
         po = json.loads(r_po.stdout)
         self.assertEqual(po["backend"], "opkg")
-        self.assertEqual(po["packages"], ["htop"])
+        self.assertEqual(po["packages"], ["htop", "zpkg"])
         self.assertEqual(po["kmod_excluded"], ["kmod-tun"])
+
+        ota_src = (REPO / "root/usr/sbin/zwrt-ota").read_text(encoding="utf-8")
+        self.assertNotIn('sort -u "$tmp_exp" -o "$tmp_exp"', ota_src)
+        self.assertNotIn('sort -u "$expanded" -o "$expanded"', ota_src)
+        self.assertIn("trap 'rm -f \"${cfg_f:-}\"' EXIT INT TERM", ota_src)
 
         # 3) RF-3: ETag 304 caching + standalone 0600 PAT via curl -K + 403 rate-limit diagnostic
         tok_secret = "github_pat_OtaWave2Secret888"
