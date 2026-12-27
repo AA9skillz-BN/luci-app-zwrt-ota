@@ -12,7 +12,8 @@ var callDownload = rpc.declare({ object: 'luci.zwrt_ota', method: 'download', pa
 var callUpgrade = rpc.declare({ object: 'luci.zwrt_ota', method: 'upgrade', params: [ 'keep', 'tag', 'mode' ], expect: {} });
 var callUpgradeTag = rpc.declare({ object: 'luci.zwrt_ota', method: 'upgrade_tag', params: [ 'tag', 'keep', 'mode' ], expect: {} });
 var callSettings = rpc.declare({ object: 'luci.zwrt_ota', method: 'set_settings', params: [ 'keep_config', 'use_mirror', 'auto_check' ], expect: {} });
-var callSetSource = rpc.declare({ object: 'luci.zwrt_ota', method: 'set_source', params: [ 'repo', 'tag_prefix', 'asset_match' ], expect: {} });
+var callSetSource = rpc.declare({ object: 'luci.zwrt_ota', method: 'set_source', params: [ 'repo', 'tag_prefix', 'asset_match', 'github_token', 'clear_token' ], expect: {} });
+var callPkgAudit = rpc.declare({ object: 'luci.zwrt_ota', method: 'pkg_audit', expect: {} });
 var callSaveKeep = rpc.declare({ object: 'luci.zwrt_ota', method: 'save_keep', params: [ 'mode', 'items' ], expect: {} });
 var callScriptGet = rpc.declare({ object: 'luci.zwrt_ota', method: 'script_get', expect: {} });
 var callScriptSave = rpc.declare({ object: 'luci.zwrt_ota', method: 'script_save', params: [ 'enabled', 'content' ], expect: {} });
@@ -126,7 +127,7 @@ function copyText(text, triggerEl, doneLabel) {
 	} catch (e) {}
 }
 
-var OTA_ASSET_VER = '2.0.0';
+var OTA_ASSET_VER = '2.1.0';
 
 function downloadLocalBackup() {
 	var sid = (typeof rpc !== 'undefined' && typeof rpc.getSessionID === 'function') ? rpc.getSessionID() : '';
@@ -1091,6 +1092,19 @@ function buildBottomSection(st) {
 		'value': st.asset_match || '',
 		'placeholder': '可选：多机型共享 Release 时的文件名关键字（如 airpi_ap3000m）'
 	});
+	var tokenStatusPill = E('span', {
+		'class': 'ota-pill' + (st.has_github_token ? ' is-ok' : '')
+	}, st.has_github_token ? '已保存 Token (0600)' : '未配置 Token');
+	var inpToken = E('input', {
+		'type': 'password', 'class': 'ota-input',
+		'autocomplete': 'new-password',
+		'value': '',
+		'placeholder': st.has_github_token ? '已配置独立 Token（留空保持不变，输入新值可覆盖）' : '可选：GitHub PAT（提升 API 限额至 5000次/时，仅存 0600 独立文件）'
+	});
+	var chkClearToken = E('input', { 'type': 'checkbox' });
+	var clearTokenLabel = E('label', {
+		'style': 'display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted,rgba(127,127,127,.9));cursor:pointer'
+	}, [ chkClearToken, E('span', {}, '清除已保存 Token') ]);
 	var sourceNote = E('span', { 'style': 'font-size:12px;color:var(--text-muted,rgba(127,127,127,.85))' }, '留空即自动沿用固件 /etc/zwrt-ota.env');
 	var btnSaveSource = E('button', { 'class': 'ota-btn ota-btn-primary ota-btn-sm', 'type': 'button' }, '保存渠道');
 	var btnResetSource = E('button', { 'class': 'ota-btn ota-btn-sm', 'type': 'button' }, '恢复机型默认');
@@ -1113,6 +1127,14 @@ function buildBottomSection(st) {
 				E('span', {}, '固件文件名匹配串（多机型 Release 过滤）'),
 				inpAsset
 			]),
+			E('label', { 'class': 'ota-field-label' }, [
+				E('span', { 'style': 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap' }, [
+					E('span', {}, 'GitHub API Token（与 ZWRT 商店共享只读）'),
+					tokenStatusPill
+				]),
+				inpToken
+			]),
+			clearTokenLabel,
 			E('div', { 'class': 'ota-source-actions' }, [
 				sourceNote,
 				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' }, [
@@ -1196,12 +1218,113 @@ function buildBottomSection(st) {
 		btnMirrorTest: btnMirrorTest,
 		mirrorResultWrap: mirrorResultWrap,
 		sourceSummaryPill: sourceSummaryPill,
+		tokenStatusPill: tokenStatusPill,
 		inpRepo: inpRepo,
 		inpPrefix: inpPrefix,
 		inpAsset: inpAsset,
+		inpToken: inpToken,
+		chkClearToken: chkClearToken,
 		sourceNote: sourceNote,
 		btnSaveSource: btnSaveSource,
 		btnResetSource: btnResetSource
+	};
+}
+
+function buildPkgAuditSection(onMsg) {
+	var countPill = E('span', { 'class': 'ota-pill' }, '未扫描');
+	var btnRefresh = E('button', { 'class': 'ota-btn ota-btn-sm', 'type': 'button' }, '重新扫描');
+	var btnExport = E('button', { 'class': 'ota-btn ota-btn-sm', 'type': 'button', 'disabled': 'disabled' }, '导出重装清单 (.txt)');
+	var btnCopy = E('button', { 'class': 'ota-btn ota-btn-primary ota-btn-sm', 'type': 'button', 'disabled': 'disabled' }, '复制重装命令');
+	var bodyWrap = E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px' }, [
+		E('div', { 'class': 'ota-img-empty' }, '切换到本页后自动审计固件之外手动安装的软件包…')
+	]);
+	var kmodNote = E('div', {
+		'class': 'ota-pref-desc',
+		'style': 'display:none;margin-top:8px;color:var(--warn-color,#d97706)'
+	}, '');
+	var loadedOnce = false;
+	var lastAudit = null;
+
+	function loadAudit() {
+		loadedOnce = true;
+		btnRefresh.disabled = true;
+		return callPkgAudit().then(function(res) {
+			btnRefresh.disabled = false;
+			lastAudit = res || {};
+			var pkgs = Array.isArray(lastAudit.packages) ? lastAudit.packages : [];
+			var kmods = Array.isArray(lastAudit.kmod_excluded) ? lastAudit.kmod_excluded : [];
+			var mgr = lastAudit.backend || lastAudit.mgr || 'apk';
+			countPill.textContent = pkgs.length + ' 个手动安装包 · ' + mgr;
+			countPill.className = 'ota-pill' + (pkgs.length > 0 ? ' is-warn' : ' is-ok');
+			btnExport.disabled = pkgs.length === 0;
+			btnCopy.disabled = !(lastAudit.reinstall_cmd && pkgs.length > 0);
+			bodyWrap.innerHTML = '';
+			if (pkgs.length === 0) {
+				bodyWrap.appendChild(E('div', { 'class': 'ota-img-empty' },
+					'未检测到 ROM 之外手动安装的用户软件包，刷机后无需额外补装。'));
+			} else {
+				pkgs.forEach(function(name) {
+					bodyWrap.appendChild(E('span', { 'class': 'ota-chip' }, name));
+				});
+			}
+			if (kmods.length > 0) {
+				kmodNote.style.display = '';
+				kmodNote.textContent = '已自动排除 ' + kmods.length + ' 个内核模块（跨内核版本旧 ABI 易冲突，请升级后按需在商店重新安装）：' + kmods.join(', ');
+			} else {
+				kmodNote.style.display = 'none';
+				kmodNote.textContent = '';
+			}
+		}).catch(function(e) {
+			btnRefresh.disabled = false;
+			bodyWrap.innerHTML = '';
+			bodyWrap.appendChild(E('div', { 'class': 'ota-img-empty' }, '软件包审计失败：' + e));
+		});
+	}
+
+	btnRefresh.addEventListener('click', loadAudit);
+	btnExport.addEventListener('click', function() {
+		var pkgs = (lastAudit && Array.isArray(lastAudit.packages)) ? lastAudit.packages : [];
+		if (!pkgs.length) return;
+		var txt = '# ZWRT OTA pre-flash user packages (' + (lastAudit.backend || lastAudit.mgr || 'apk') + ')\n' + pkgs.join('\n') + '\n';
+		try {
+			var blob = new Blob([ txt ], { type: 'text/plain;charset=utf-8' });
+			var url = URL.createObjectURL(blob);
+			var a = document.createElement('a');
+			a.href = url;
+			a.download = 'zwrt-user-packages.txt';
+			document.body.appendChild(a);
+			a.click();
+			document.body.removeChild(a);
+			setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+			onMsg('已导出 ' + pkgs.length + ' 个软件包清单（可在升级后直接导入 ZWRT 商店批量恢复）', false);
+		} catch (e) {
+			onMsg('导出清单失败：' + e, true);
+		}
+	});
+	btnCopy.addEventListener('click', function() {
+		if (!lastAudit || !lastAudit.reinstall_cmd) return;
+		copyText(lastAudit.reinstall_cmd, btnCopy, '已复制命令');
+	});
+
+	var card = E('div', { 'class': 'ota-card' }, [
+		E('div', { 'class': 'ota-sec-head' }, [
+			E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;gap:8px' }, [
+				E('h3', { 'class': 'ota-sec-title' }, '刷前已装软件审计'),
+				countPill
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' }, [ btnRefresh, btnExport, btnCopy ])
+		]),
+		E('div', { 'class': 'ota-pref-desc', 'style': 'margin:-4px 0 10px' },
+			'sysupgrade 仅保留配置不保留手动安装的软件包；升级前导出清单，升级后可在 ZWRT 商店「导入清单恢复」或直接运行复制的重装命令。'),
+		bodyWrap,
+		kmodNote
+	]);
+
+	return {
+		card: card,
+		ensureLoaded: function() {
+			if (!loadedOnce) loadAudit();
+		}
 	};
 }
 
@@ -1693,12 +1816,20 @@ return view.extend({
 
 		function syncSourceInputs(s, force) {
 			bottom.sourceSummaryPill.textContent = s.repo || '默认渠道';
+			var hasTok = !!s.has_github_token;
+			bottom.tokenStatusPill.textContent = hasTok ? '已保存 Token (0600)' : '未配置 Token';
+			bottom.tokenStatusPill.className = 'ota-pill' + (hasTok ? ' is-ok' : '');
+			bottom.inpToken.placeholder = hasTok
+				? '已配置独立 Token（留空保持不变，输入新值可覆盖）'
+				: '可选：GitHub PAT（提升 API 限额至 5000次/时，仅存 0600 独立文件）';
 			var active = document.activeElement;
 			if (force || (active !== bottom.inpRepo && active !== bottom.inpPrefix && active !== bottom.inpAsset)) {
 				if (force) {
 					bottom.inpRepo.value = s.repo || '';
 					bottom.inpPrefix.value = s.tag_prefix || '';
 					bottom.inpAsset.value = s.asset_match || '';
+					bottom.inpToken.value = '';
+					bottom.chkClearToken.checked = false;
 				}
 			}
 		}
@@ -1942,15 +2073,15 @@ return view.extend({
 			});
 		});
 
-		function saveSource(repoVal, prefixVal, assetVal) {
+		function saveSource(repoVal, prefixVal, assetVal, tokenVal, clearTokenVal) {
 			bottom.sourceNote.textContent = '保存中…';
-			callSetSource(repoVal, prefixVal, assetVal).then(function(r) {
+			callSetSource(repoVal, prefixVal, assetVal, tokenVal || '', !!clearTokenVal).then(function(r) {
 				if (!r || r.error) {
 					bottom.sourceNote.textContent = (r && r.error) || '保存失败';
 					return;
 				}
 				latest = null;
-				bottom.sourceNote.textContent = '✓ 已更新渠道，请点击「检查更新」刷新';
+				bottom.sourceNote.textContent = '✓ 已更新渠道配置，请点击「检查更新」刷新';
 				callStatus().then(function(s) {
 					syncSourceInputs(s || {}, true);
 					applyStatus(s);
@@ -1960,10 +2091,16 @@ return view.extend({
 			});
 		}
 		bottom.btnSaveSource.addEventListener('click', function() {
-			saveSource(bottom.inpRepo.value.trim(), bottom.inpPrefix.value.trim(), bottom.inpAsset.value.trim());
+			saveSource(
+				bottom.inpRepo.value.trim(),
+				bottom.inpPrefix.value.trim(),
+				bottom.inpAsset.value.trim(),
+				bottom.inpToken.value.trim(),
+				bottom.chkClearToken.checked
+			);
 		});
 		bottom.btnResetSource.addEventListener('click', function() {
-			saveSource('', '', '');
+			saveSource('', '', '', '', false);
 		});
 
 		poll.add(function() {
@@ -2023,8 +2160,10 @@ return view.extend({
 			summaryStrip
 		]);
 		var snapshots = buildSnapshotsSection(setMsg);
+		var pkgAudit = buildPkgAuditSection(setMsg);
 		var paneCfg = E('div', { 'class': 'ota-pane', 'style': 'display:none' }, [
 			backup.card,
+			pkgAudit.card,
 			snapshots.card,
 			bottom.grid
 		]);
@@ -2045,8 +2184,10 @@ return view.extend({
 				item[1].setAttribute('aria-selected', on ? 'true' : 'false');
 				item[2].style.display = on ? '' : 'none';
 			});
-			if (activeTab === 'settings')
+			if (activeTab === 'settings') {
 				snapshots.ensureLoaded();
+				pkgAudit.ensureLoaded();
+			}
 		}
 
 		tabBtnFw.addEventListener('click', function() { switchMainTab('firmware'); });

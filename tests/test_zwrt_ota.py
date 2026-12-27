@@ -56,6 +56,7 @@ class PackageContractTests(unittest.TestCase):
         acl = json.loads((REPO / "root/usr/share/rpcd/acl.d/luci-app-zwrt-ota.json").read_text(encoding="utf-8"))
         entry = acl["luci-app-zwrt-ota"]
         self.assertIn("status", entry["read"]["ubus"]["luci.zwrt_ota"])
+        self.assertIn("pkg_audit", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertNotIn("hot_list", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertNotIn("hot_check", entry["read"]["ubus"]["luci.zwrt_ota"])
         self.assertIn("snapshots_list", entry["read"]["ubus"]["luci.zwrt_ota"])
@@ -71,7 +72,7 @@ class PackageContractTests(unittest.TestCase):
         makefile = (REPO / "Makefile").read_text(encoding="utf-8")
         for needle in (
             "PKG_NAME:=luci-app-zwrt-ota",
-            "PKG_VERSION:=2.0.0",
+            "PKG_VERSION:=2.1.0",
             "PKGARCH:=all",
             "/usr/sbin/zwrt-ota",
             "$(LN) zwrt-ota $(1)/usr/sbin/ap3000m-ota",
@@ -86,6 +87,9 @@ class PackageContractTests(unittest.TestCase):
 
         abi = (REPO / "root/usr/share/zwrt-ota/runtime-abi").read_text(encoding="utf-8").strip()
         self.assertTrue(abi.isdigit() and int(abi) >= 1)
+
+        keep = (REPO / "root/lib/upgrade/keep.d/luci-app-zwrt-ota").read_text(encoding="utf-8")
+        self.assertIn("/etc/zwrt-ota/github_token", keep)
 
     def test_overview_uses_darkmode_safe_tokens_static_css_and_luci_modal(self):
         js_path = REPO / "htdocs/luci-static/resources/view/zwrt-ota/overview.js"
@@ -119,6 +123,10 @@ class PackageContractTests(unittest.TestCase):
     def test_ucode_no_nul_regex_literals(self):
         uc_src = (REPO / "root/usr/share/rpcd/ucode/zwrt-ota.uc").read_text(encoding="utf-8")
         self.assertNotRegex(uc_src, r"/[^/\n]*\\x00[^/\n]*/")
+        self.assertNotIn("(?:", uc_src)
+        self.assertNotRegex(uc_src, r"/[^/\n]*(\+\?|\*\?|\?\?)[^/\n]*/")
+        self.assertNotRegex(uc_src, r"/[^/\n]*(?<!\\)\[[^\]\n]*\\[sdwSDW][^\]\n]*\][^/\n]*/")
+        self.assertNotRegex(uc_src, r"\.(toUpperCase|toLowerCase|startsWith|endsWith|includes)\(")
 
 
 @unittest.skipUnless(BASH and JQ, "bash and jq are required")
@@ -649,6 +657,241 @@ cp "$CRON_FILE" "$TASK_TMP/cron_after_off"
         self.assertIn("zwrt-ota check --cache", (self.root / "cron_after_on").read_text(encoding="utf-8"))
         self.assertNotIn("zwrt-ota check --cache", (self.root / "cron_after_off").read_text(encoding="utf-8"))
 
+    def test_v210_multiformat_efi_disambiguation_pkg_audit_and_etag_pat(self):
+        # 1) RF-4: Multi-format (.itb / .img.gz / combined-efi vs combined) & 3-col DL_TAG_FILE progress
+        itb_payload = b"FIT-ITB-IMAGE-PAYLOAD-2026"
+        itb_sha = hashlib.sha256(itb_payload).hexdigest()
+        (self.root / "itb.fixture").write_bytes(itb_payload)
+
+        api_itb = json.dumps([
+            {
+                "id": 201,
+                "tag_name": "ZWRT-AP3000M-26.12.27",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-27T00:00:00Z",
+                "assets": [
+                    {
+                        "name": "immortalwrt-mediatek-filogic-airpi_ap3000m-squashfs-sysupgrade.itb",
+                        "size": len(itb_payload),
+                        "digest": f"sha256:{itb_sha}",
+                    }
+                ],
+            }
+        ])
+        res_itb = self.shell(
+            '''
+curl() {
+  local out=""
+  while [ $# -gt 0 ]; do [ "$1" = "-o" ] && { shift; out="$1"; }; shift; done
+  cp "$TASK_TMP/itb.fixture" "$out"
+}
+img=$(cmd_download --tag ZWRT-AP3000M-26.12.27)
+printf 'IMG=%s\n' "$img"
+verified_local ZWRT-AP3000M-26.12.27 >/dev/null
+printf 'ZWRT-AP3000M-26.12.27 %s ZWRT-AP3000M-26.12.27.itb\n' "$(wc -c < "$img" | tr -d ' ')" > "$DL_TAG_FILE"
+printf '12345' > "$TASK_TMP/ZWRT-AP3000M-26.12.27.itb.part"
+ui_json=$(cmd_ui_status | jq -c .)
+printf 'UI=%s\n' "$ui_json"
+del_json=$(cmd_delete_image ZWRT-AP3000M-26.12.27 | jq -c .)
+printf 'DEL=%s\n' "$del_json"
+''',
+            API_JSON=api_itb,
+        )
+        self.assertEqual(res_itb.returncode, 0, res_itb.stderr + res_itb.stdout)
+        self.assertIn("ZWRT-AP3000M-26.12.27.itb", res_itb.stdout)
+        ui_line = [ln[3:] for ln in res_itb.stdout.splitlines() if ln.startswith("UI=")][0]
+        ui_obj = json.loads(ui_line)
+        self.assertIn("ZWRT-AP3000M-26.12.27", ui_obj["images"])
+        self.assertEqual(ui_obj["download_bytes"], 5)
+        del_line = [ln[4:] for ln in res_itb.stdout.splitlines() if ln.startswith("DEL=")][0]
+        self.assertTrue(json.loads(del_line)["ok"])
+
+        # x86_64 combined-efi.img.gz vs combined.img.gz auto-disambiguation + real board ambiguity still rejected
+        api_x86 = json.dumps([
+            {
+                "id": 202,
+                "tag_name": "ZWRT-AP3000M-x86-1",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-27T01:00:00Z",
+                "assets": [
+                    {"name": "immortalwrt-x86-64-generic-squashfs-combined-efi.img.gz", "size": 100, "digest": "sha256:" + "a" * 64},
+                    {"name": "immortalwrt-x86-64-generic-squashfs-combined.img.gz", "size": 100, "digest": "sha256:" + "b" * 64},
+                ],
+            }
+        ])
+        api_ambig = json.dumps([
+            {
+                "id": 203,
+                "tag_name": "ZWRT-AP3000M-ambig-1",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-27T01:00:00Z",
+                "assets": [
+                    {"name": "immortalwrt-boardA-squashfs-sysupgrade.img.gz", "size": 100, "digest": "sha256:" + "a" * 64},
+                    {"name": "immortalwrt-boardB-squashfs-sysupgrade.img.gz", "size": 100, "digest": "sha256:" + "b" * 64},
+                ],
+            }
+        ])
+        efi_dir = self.root / "efi"
+        efi_dir.mkdir()
+        r_efi = self.shell('printf "%s" "$API_JSON" | parse_tag ""', API_JSON=api_x86, ZWRT_OTA_EFI_DIR=efi_dir.as_posix())
+        self.assertIn("combined-efi.img.gz", r_efi.stdout)
+        r_bios = self.shell('printf "%s" "$API_JSON" | parse_tag ""', API_JSON=api_x86, ZWRT_OTA_EFI_DIR=(self.root / "no-efi").as_posix())
+        self.assertIn("squashfs-combined.img.gz", r_bios.stdout)
+        r_amb = self.shell('printf "%s" "$API_JSON" | parse_tag ""', API_JSON=api_ambig, ZWRT_OTA_EFI_DIR=efi_dir.as_posix())
+        self.assertEqual(r_amb.stdout.strip(), "", "genuine multi-board ambiguity must still be rejected")
+
+        # 2) pkg-audit (apk + opkg) & preflight check #9 user_pkgs
+        sr_apk = self.root / "sr-apk"
+        (sr_apk / "etc/apk").mkdir(parents=True)
+        (sr_apk / "rom/etc/apk").mkdir(parents=True)
+        (sr_apk / "lib/apk/db").mkdir(parents=True)
+        write_lf(sr_apk / "etc/apk/world", "# world\n!excluded\n@edge\nbase-files\nbusybox\nsing-box>=1.11\nttyd@comm\nkmod-usb-net\n")
+        write_lf(sr_apk / "rom/etc/apk/world", "base-files\nbusybox\n")
+        write_lf(sr_apk / "lib/apk/db/installed", "P:base-files\nV:1-r1\n\nP:sing-box\nV:1.11.4-r1\n\nP:ttyd\nV:1.7.7-r1\n\nP:kmod-usb-net\nV:6.12.74-r1\n\n")
+        r_pa = self.shell('cmd_pkg_audit', ZWRT_OTA_SYSROOT=sr_apk.as_posix())
+        self.assertEqual(r_pa.returncode, 0, r_pa.stderr + r_pa.stdout)
+        pa = json.loads(r_pa.stdout)
+        self.assertTrue(pa["ok"])
+        self.assertEqual(pa["schema"], 1)
+        self.assertEqual(pa["backend"], "apk")
+        self.assertTrue(pa["rom_baseline_available"])
+        self.assertEqual(pa["packages"], ["sing-box", "ttyd"])
+        self.assertEqual(pa["kmod_excluded"], ["kmod-usb-net"])
+        self.assertIn("sing-box", pa["reinstall_cmd"])
+        self.assertNotIn("kmod-usb-net", pa["reinstall_cmd"])
+        self.assertNotIn("busybox", pa["reinstall_cmd"])
+
+        # preflight includes check #9 user_pkgs warning
+        r_pf = self.shell(
+            '''
+sysupgrade() { return 0; }
+cmd_scan_plugins() { printf '[{"id":"network_wifi","installed":true,"selected":true,"size_kb":100,"paths":["/etc/config"]}]'; }
+audit_backup_bloat() { printf '{"top":[],"bombs":[]}'; }
+cmd_preflight --mode custom
+''',
+            ZWRT_OTA_SYSROOT=sr_apk.as_posix(),
+        )
+        self.assertEqual(r_pf.returncode, 0, r_pf.stderr + r_pf.stdout)
+        pf = json.loads(r_pf.stdout)
+        up_rows = [c for c in pf["checks"] if c["id"] == "user_pkgs"]
+        self.assertEqual(len(up_rows), 1)
+        self.assertEqual(up_rows[0]["status"], "warn")
+        self.assertEqual(pf["user_installed_count"], 2)
+
+        # opkg mode pkg-audit
+        sr_opkg = self.root / "sr-opkg"
+        (sr_opkg / "usr/lib/opkg").mkdir(parents=True)
+        (sr_opkg / "rom/usr/lib/opkg").mkdir(parents=True)
+        write_lf(
+            sr_opkg / "usr/lib/opkg/status",
+            "Package: busybox\nVersion: 1.36\nStatus: install user installed\n\n"
+            "Package: htop\nVersion: 3.3.0\nStatus: install user installed\n\n"
+            "Package: kmod-tun\nVersion: 6.6\nStatus: install user installed\n\n",
+        )
+        write_lf(sr_opkg / "rom/usr/lib/opkg/status", "Package: busybox\nVersion: 1.36\nStatus: install user installed\n\n")
+        r_po = self.shell('cmd_pkg_audit', ZWRT_OTA_SYSROOT=sr_opkg.as_posix())
+        po = json.loads(r_po.stdout)
+        self.assertEqual(po["backend"], "opkg")
+        self.assertEqual(po["packages"], ["htop"])
+        self.assertEqual(po["kmod_excluded"], ["kmod-tun"])
+
+        # 3) RF-3: ETag 304 caching + standalone 0600 PAT via curl -K + 403 rate-limit diagnostic
+        tok_secret = "github_pat_OtaWave2Secret888"
+        r_etag = run_shell(
+            self.root,
+            SOURCE + f'''
+jq() {{ "$OTA_TEST_JQ" "$@"; }}
+cfg() {{ return 1; }}
+repo() {{ printf '%s' "${{MOCK_REPO:-AA9skillz-BN/OpenWRT-CI}}"; }}
+tag_prefix() {{ printf 'ZWRT-AP3000M-'; }}
+asset_match() {{ printf ''; }}
+work_dir() {{ printf '%s' "$TASK_TMP"; }}
+OTA_TOKEN_FILE="$TASK_TMP/etc/zwrt-ota/github_token"
+API_LIST_CACHE="$TASK_TMP/api-list.json"
+API_LIST_ETAG="$TASK_TMP/api-list.etag"
+API_LIST_REPO="$TASK_TMP/api-list.repo"
+DL_TAG_FILE="$TASK_TMP/dl.tag"
+DL_RESULT_FILE="$TASK_TMP/dl.result"
+CACHE_FILE="$TASK_TMP/check.json"
+OP_FILE="$TASK_TMP/op.json"
+OP_LOG="$TASK_TMP/op.log"
+LOCK="$TASK_TMP/ota.lock"
+PENDING_FILE="$TASK_TMP/pending"
+RESULT_FILE="$TASK_TMP/result"
+POST_SCRIPT_FILE="$TASK_TMP/post.sh"
+HOT_FAST_MIRROR_FILE="$TASK_TMP/fast"
+
+printf '%s\\n' "{tok_secret}" | cmd_set_token >/dev/null
+stat_mode=$(stat -c %a "$OTA_TOKEN_FILE" 2>/dev/null || stat -f %Lp "$OTA_TOKEN_FILE")
+printf 'MODE=%s\\n' "$stat_mode"
+ui_out=$(cmd_ui_status | jq -c .)
+printf 'UI_TOK=%s\\n' "$ui_out"
+
+curl() {{
+  printf 'ARGV: %s\\n' "$*" >> "$TASK_TMP/curl.log"
+  local hdr="" out="" cfgf="" wf=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -D) shift; hdr="$1" ;;
+      -o) shift; out="$1" ;;
+      -K) shift; cfgf="$1" ;;
+      -w) shift; wf="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$cfgf" ] && [ -r "$cfgf" ] && sed 's/^/CFG: /' "$cfgf" >> "$TASK_TMP/curl.log"
+  local m
+  m=$(cat "$TASK_TMP/curl.mode")
+  if [ "$m" = "200" ]; then
+    printf 'HTTP/2 200\\r\\netag: W/"ota-etag-1"\\r\\nx-ratelimit-remaining: 4998\\r\\n\\r\\n' > "$hdr"
+    printf '[{{"id":1,"tag_name":"ZWRT-AP3000M-v1","draft":false,"prerelease":false,"assets":[]}}]' > "$out"
+    printf '200'
+    return 0
+  elif [ "$m" = "304" ]; then
+    printf 'HTTP/2 304\\r\\netag: W/"ota-etag-1"\\r\\n\\r\\n' > "$hdr"
+    : > "$out"
+    printf '304'
+    return 0
+  elif [ "$m" = "403" ]; then
+    printf 'HTTP/2 403\\r\\nx-ratelimit-remaining: 0\\r\\n\\r\\n' > "$hdr"
+    printf '{{"message":"API rate limit exceeded"}}' > "$out"
+    printf '403'
+    return 0
+  fi
+  return 22
+}}
+
+printf '200' > "$TASK_TMP/curl.mode"
+out1=$(fetch_api)
+printf 'OUT1=%s\\n' "$out1"
+printf '304' > "$TASK_TMP/curl.mode"
+out2=$(fetch_api)
+printf 'OUT2=%s\\n' "$out2"
+printf '403' > "$TASK_TMP/curl.mode"
+if fetch_api >/dev/null 2>"$TASK_TMP/rl.err"; then
+  printf 'RL_RC=0\\n'
+else
+  printf 'RL_RC=1\\n'
+fi
+printf 'RL_ERR=%s\\n' "$(cat "$TASK_TMP/rl.err")"
+''',
+        )
+        self.assertEqual(r_etag.returncode, 0, r_etag.stderr + r_etag.stdout)
+        self.assertIn("MODE=600", r_etag.stdout)
+        ui_tok_line = [ln[7:] for ln in r_etag.stdout.splitlines() if ln.startswith("UI_TOK=")][0]
+        self.assertTrue(json.loads(ui_tok_line)["has_github_token"])
+        self.assertNotIn(tok_secret, ui_tok_line)
+        self.assertIn("ZWRT-AP3000M-v1", [ln for ln in r_etag.stdout.splitlines() if ln.startswith("OUT2=")][0])
+        self.assertIn("RL_RC=1", r_etag.stdout)
+        self.assertIn("PAT", r_etag.stdout)
+        clog = (self.root / "curl.log").read_text(encoding="utf-8")
+        self.assertFalse(any(ln.startswith("ARGV:") and tok_secret in ln for ln in clog.splitlines()))
+        self.assertTrue(any(ln.startswith("CFG:") and tok_secret in ln for ln in clog.splitlines()))
+        self.assertIn('If-None-Match: W/\\"ota-etag-1\\"', clog)
+
 
 @unittest.skipUnless(UCODE, "ucode runtime required (installed by CI)")
 class OtaRpcTests(unittest.TestCase):
@@ -659,7 +902,7 @@ class OtaRpcTests(unittest.TestCase):
 let code = 0, output = 'started', calls = [], is_enabled = '1', files = {}, store = {};
 function popen(command, mode) {
     push(calls, command);
-    return { read: function() { return output; }, close: function() { return code; } };
+    return { write: function() {}, read: function() { return output; }, close: function() { return code; } };
 }
 function readfile(p) {
     if (p == '/etc/zwrt-build.tag') return 'ZWRT-AP3000M-fixture';
@@ -668,6 +911,7 @@ function readfile(p) {
 function writefile(p, v) { files[p] = '' + v; return length('' + v); }
 function unlink(p) { delete files[p]; return true; }
 function chmod(p, m) { return true; }
+function mkdir(p, m) { return true; }
 function stat(p) { return { mtime: 100 }; }
 function cursor() {
     return {
@@ -708,6 +952,11 @@ assert(store.repo == 'AA9skillz-BN/OpenWRT-CI' && store.asset_match == 'airpi_ap
 assert(files['/tmp/zwrt-ota-check.json'] == null);
 assert(api.set_source.call({ args: { repo: 'bad repo;id', tag_prefix: '', asset_match: '' } }).error != null);
 assert(api.set_source.call({ args: { repo: '', tag_prefix: '', asset_match: '' } }).ok == true);
+assert(api.set_source.call({ args: { repo: 'AA9skillz-BN/OpenWRT-CI', tag_prefix: '', asset_match: '', github_token: 'ghp_ValidOta123', clear_token: false } }).ok == true);
+assert(store.github_token == null, 'github_token must never be stored in UCI');
+assert(api.set_source.call({ args: { repo: '', tag_prefix: '', asset_match: '', github_token: 'bad token space', clear_token: false } }).error != null);
+output = '{"ok":true,"schema":1,"backend":"apk","packages":["ttyd"],"user_packages":[{"name":"ttyd","version":"1.7"}],"kmod_excluded":[],"user_installed_count":1,"reinstall_cmd":"apk update && apk add ttyd"}';
+assert(api.pkg_audit.call().user_installed_count == 1);
 
 output = '{"ok":true,"syntax_ok":true,"syntax_error":"","lines":2,"bytes":20,"has_crlf":false,"warnings":[]}';
 assert(api.script_check.call({ args: { content: '#!/bin/sh\\necho hi\\n' } }).syntax_ok == true);

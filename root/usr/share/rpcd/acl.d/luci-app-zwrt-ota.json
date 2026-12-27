@@ -8,6 +8,7 @@
 					"check",
 					"plugins",
 					"preflight",
+					"pkg_audit",
 					"script_get",
 					"script_check",
 					"mirror_test",

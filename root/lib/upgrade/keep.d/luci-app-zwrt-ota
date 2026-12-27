@@ -4,3 +4,4 @@
 /etc/zwrt-ota-post.sh
 /etc/zwrt-ota-post.pending
 /etc/zwrt-ota-post.log
+/etc/zwrt-ota/github_token

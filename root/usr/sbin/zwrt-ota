@@ -36,6 +36,10 @@ MARGIN_KB=20480
 DL_TAG_FILE=/tmp/zwrt-ota-dl.tag
 DL_RESULT_FILE=/tmp/zwrt-ota-dl.result
 CACHE_FILE=/tmp/zwrt-ota-check.json
+API_LIST_CACHE=/tmp/zwrt-ota-api-list.json
+API_LIST_ETAG=/tmp/zwrt-ota-api-list.etag
+API_LIST_REPO=/tmp/zwrt-ota-api-list.repo
+OTA_TOKEN_FILE="${ZWRT_OTA_TOKEN_FILE:-/etc/zwrt-ota/github_token}"
 OP_FILE=/tmp/zwrt-ota-operation.json
 OP_LOG=/tmp/zwrt-ota-operation.log
 LOCK=/var/lock/zwrt-ota.lock
@@ -722,6 +726,19 @@ cmd_preflight() {
 		add_check_row "$tmp_checks" backup_bloat "备份体积与套娃扫描" pass "未发现冗余大文件或套娃备份路径（预估 $((est_kb / 1024)) MB）"
 	fi
 
+	# 9) User-installed post-flash package audit
+	local pa_json user_pkg_cnt=0 user_pkg_prev='[]' user_pkg_txt=""
+	pa_json=$(cmd_pkg_audit 2>/dev/null || printf '{}')
+	user_pkg_cnt=$(printf '%s' "$pa_json" | jq -r '.user_installed_count // 0' 2>/dev/null || echo 0)
+	case "$user_pkg_cnt" in ''|*[!0-9]*) user_pkg_cnt=0 ;; esac
+	user_pkg_prev=$(printf '%s' "$pa_json" | jq -c '(.packages // [])[0:8]' 2>/dev/null || printf '[]')
+	user_pkg_txt=$(printf '%s' "$user_pkg_prev" | jq -r 'join("、")' 2>/dev/null || true)
+	if [ "$user_pkg_cnt" -gt 0 ]; then
+		add_check_row "$tmp_checks" user_pkgs "附加软件包重装清单" warn "检测到 ${user_pkg_cnt} 个刷机后需重装的用户软件包（如 ${user_pkg_txt}），建议先导出重装清单，刷机后在 ZWRT 商店一键恢复"
+	else
+		add_check_row "$tmp_checks" user_pkgs "附加软件包重装清单" pass "未发现需手动重装的额外用户软件包"
+	fi
+
 	local checks_json blocked warn_cnt can_proceed=true
 	checks_json=$(jq -s '.' "$tmp_checks" 2>/dev/null || printf '[]')
 	rm -f "$tmp_checks"
@@ -734,10 +751,135 @@ cmd_preflight() {
 		--arg mode "$mode" --arg tag "$want" \
 		--argjson est_backup_kb "$est_kb" --argjson mem_avail_kb "$mem_kb" --argjson free_disk_kb "$disk_kb" \
 		--argjson backup_top "$backup_top" --argjson backup_bombs "$backup_bombs" \
+		--argjson user_installed_count "$user_pkg_cnt" --argjson user_packages_preview "$user_pkg_prev" \
 		--argjson checks "$checks_json" \
 		'{ok:$ok,can_proceed:$can_proceed,blocked_count:$blocked_count,warn_count:$warn_count,
 		  mode:$mode,tag:$tag,est_backup_kb:$est_backup_kb,mem_avail_kb:$mem_avail_kb,free_disk_kb:$free_disk_kb,
-		  backup_top:$backup_top,backup_bombs:$backup_bombs,checks:$checks}'
+		  backup_top:$backup_top,backup_bombs:$backup_bombs,
+		  user_installed_count:$user_installed_count,user_packages_preview:$user_packages_preview,
+		  checks:$checks}'
+}
+
+ota_is_protected_pkg() {
+	case "${1:-}" in
+		base-files|busybox|libc|libgcc1|kernel|procd|ubus|uci|rpcd|rpcd-mod-ucode|uhttpd|luci-base|firewall4|nftables-json|netifd|dnsmasq-full|luci-theme-zwrt|luci-app-zwrt-store|luci-app-zwrt-ota|luci-app-zwrt-fix)
+			return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+ota_parse_apk_world() {
+	local wf="$1"
+	[ -r "$wf" ] || return 0
+	LC_ALL=C awk '
+		{
+			sub(/\r$/, "")
+			sub(/#.*$/, "")
+			gsub(/^[ \t]+|[ \t]+$/, "")
+			if ($0 == "" || substr($0, 1, 1) == "!" || substr($0, 1, 1) == "@") next
+			tok = $1
+			sub(/[=<>~].*$/, "", tok)
+			sub(/@.*$/, "", tok)
+			if (tok ~ /^[A-Za-z0-9][A-Za-z0-9._+-]*$/ && length(tok) <= 96) print tok
+		}
+	' "$wf" | sort -u
+}
+
+cmd_pkg_audit() {
+	local sr="${ZWRT_OTA_SYSROOT:-}" backend="opkg" rom_avail=false total_inst=0
+	if [ -r "${sr}/etc/apk/world" ] || { [ -z "$sr" ] && command -v apk >/dev/null 2>&1; }; then
+		backend="apk"
+	fi
+	local tmp_exp="/tmp/.zwrt-ota-pa-exp.$$" tmp_rom="/tmp/.zwrt-ota-pa-rom.$$" tmp_diff="/tmp/.zwrt-ota-pa-diff.$$" tmp_ver="/tmp/.zwrt-ota-pa-ver.$$"
+	: > "$tmp_exp"; : > "$tmp_rom"; : > "$tmp_diff"; : > "$tmp_ver"
+
+	if [ "$backend" = "apk" ]; then
+		ota_parse_apk_world "${sr}/etc/apk/world" > "$tmp_exp"
+		local apkdb=""
+		for apkdb in "${sr}/lib/apk/db/installed" "${sr}/usr/lib/apk/db/installed"; do
+			[ -r "$apkdb" ] && break || apkdb=""
+		done
+		if [ -n "$apkdb" ]; then
+			LC_ALL=C awk '
+				/^P:/ { p = substr($0, 3); sub(/\r$/, "", p) }
+				/^V:/ { v = substr($0, 3); sub(/\r$/, "", v) }
+				/^$/  { if (p != "") printf "%s\t%s\n", p, v; p = ""; v = "" }
+				END   { if (p != "") printf "%s\t%s\n", p, v }
+			' "$apkdb" > "$tmp_ver"
+			total_inst=$(wc -l < "$tmp_ver" | tr -d ' ')
+		fi
+		if [ -r "${sr}/rom/etc/apk/world" ]; then
+			rom_avail=true
+			ota_parse_apk_world "${sr}/rom/etc/apk/world" > "$tmp_rom"
+		elif [ -r "${sr}/rom/lib/apk/db/installed" ]; then
+			rom_avail=true
+			LC_ALL=C awk '/^P:/ { p = substr($0, 3); sub(/\r$/, "", p); if (p != "") print p }' "${sr}/rom/lib/apk/db/installed" | sort -u > "$tmp_rom"
+		fi
+	else
+		local stf="${sr}/usr/lib/opkg/status"
+		if [ -r "$stf" ]; then
+			LC_ALL=C awk '
+				/^Package:[ \t]*/ { p = substr($0, 9); sub(/^[ \t]+/, "", p); sub(/\r$/, "", p); v = ""; u = 0 }
+				/^Version:[ \t]*/ { v = substr($0, 9); sub(/^[ \t]+/, "", v); sub(/\r$/, "", v) }
+				/^Status:.*user.*installed/ { u = 1 }
+				/^$/ { if (p != "") { printf "%s\t%s\n", p, v; if (u == 1) print p > expf } p = ""; v = ""; u = 0 }
+				END  { if (p != "") { printf "%s\t%s\n", p, v; if (u == 1) print p > expf } }
+			' expf="$tmp_exp" "$stf" > "$tmp_ver"
+			sort -u "$tmp_exp" -o "$tmp_exp" 2>/dev/null || true
+			total_inst=$(wc -l < "$tmp_ver" | tr -d ' ')
+		fi
+		if [ -r "${sr}/rom/usr/lib/opkg/status" ]; then
+			rom_avail=true
+			LC_ALL=C awk '/^Package:[ \t]*/ { p = substr($0, 9); sub(/^[ \t]+/, "", p); sub(/\r$/, "", p); if (p != "") print p }' "${sr}/rom/usr/lib/opkg/status" | sort -u > "$tmp_rom"
+		fi
+	fi
+
+	if [ "$rom_avail" = "true" ]; then
+		awk 'NR==FNR {r[$0]=1; next} !($0 in r) {print}' "$tmp_rom" "$tmp_exp" | sort -u > "$tmp_diff"
+	else
+		cp "$tmp_exp" "$tmp_diff"
+	fi
+
+	local safe_list="/tmp/.zwrt-ota-pa-safe.$$" kmod_list="/tmp/.zwrt-ota-pa-kmod.$$"
+	: > "$safe_list"; : > "$kmod_list"
+	local p
+	while IFS= read -r p; do
+		[ -n "$p" ] || continue
+		ota_is_protected_pkg "$p" && continue
+		case "$p" in
+			kmod-*) printf '%s\n' "$p" >> "$kmod_list" ;;
+			*)      printf '%s\n' "$p" >> "$safe_list" ;;
+		esac
+	done < "$tmp_diff"
+
+	local pkgs_json kmod_json user_objs_json safe_cnt=0 cmd_pkgs="" reinstall_cmd=""
+	pkgs_json=$(jq -Rsc 'split("\n") | map(select(length>0))' "$safe_list")
+	kmod_json=$(jq -Rsc 'split("\n") | map(select(length>0))' "$kmod_list")
+	safe_cnt=$(wc -l < "$safe_list" | tr -d ' ')
+	case "$safe_cnt" in ''|*[!0-9]*) safe_cnt=0 ;; esac
+	case "$total_inst" in ''|*[!0-9]*) total_inst=0 ;; esac
+
+	local ver_map="/tmp/.zwrt-ota-pa-vmap.$$"
+	jq -Rn 'reduce inputs as $l ({}; ($l | split("\t")) as $p | if ($p|length)>=2 then .[$p[0]] = $p[1] else . end)' < "$tmp_ver" > "$ver_map"
+	user_objs_json=$(jq -Rsc --slurpfile vm "$ver_map" 'split("\n") | map(select(length>0) | {name:.,version:($vm[0][.] // "")})' "$safe_list")
+
+	if [ "$safe_cnt" -gt 0 ]; then
+		cmd_pkgs=$(tr '\n' ' ' < "$safe_list" | sed 's/[[:space:]]*$//')
+		if [ "$backend" = "apk" ]; then
+			reinstall_cmd="apk update && apk add ${cmd_pkgs}"
+		else
+			reinstall_cmd="opkg update && opkg install ${cmd_pkgs}"
+		fi
+	fi
+	rm -f "$tmp_exp" "$tmp_rom" "$tmp_diff" "$tmp_ver" "$safe_list" "$kmod_list" "$ver_map"
+	jq -cn --arg backend "$backend" --argjson rom_avail "$rom_avail" \
+		--argjson total_inst "$total_inst" --argjson user_cnt "$safe_cnt" \
+		--argjson packages "$pkgs_json" --argjson user_packages "$user_objs_json" \
+		--argjson kmod_excluded "$kmod_json" --arg reinstall_cmd "$reinstall_cmd" \
+		'{ok:true,schema:1,backend:$backend,rom_baseline_available:$rom_avail,
+		  total_installed:$total_inst,user_installed_count:$user_cnt,
+		  packages:$packages,user_packages:$user_packages,
+		  kmod_excluded:$kmod_excluded,reinstall_cmd:$reinstall_cmd}'
 }
 
 build_custom_backup_tar() {
@@ -746,7 +888,7 @@ build_custom_backup_tar() {
 	: > "$flist"
 
 	local p
-	for p in "$PENDING_FILE" "$RESULT_FILE" /etc/config/zwrt_ota; do
+	for p in "$PENDING_FILE" "$RESULT_FILE" /etc/config/zwrt_ota "$OTA_TOKEN_FILE"; do
 		[ -e "$p" ] && printf '%s\n' "${p#/}" >> "$flist"
 	done
 
@@ -830,36 +972,201 @@ ensure_dir() {
 	[ -d "$d" ] || mkdir -p "$d" || die "无法创建 $d"
 }
 
-# ---------- GitHub Release API 与元数据校验 ----------
+# ---------- GitHub Release API 与元数据校验（支持 ETag 304 与独立 0600 PAT） ----------
+
+ota_github_token() {
+	if [ -n "${ZWRT_OTA_GITHUB_TOKEN:-}" ]; then
+		printf '%s' "$ZWRT_OTA_GITHUB_TOKEN" | tr -d '\r\n'
+		return 0
+	fi
+	if [ -r "$OTA_TOKEN_FILE" ]; then
+		head -n 1 "$OTA_TOKEN_FILE" 2>/dev/null | tr -d '\r\n'
+		return 0
+	fi
+	printf ''
+}
+
+cmd_set_token() {
+	if [ "${1:-}" = "--clear" ]; then
+		rm -f "$OTA_TOKEN_FILE" "$API_LIST_CACHE" "$API_LIST_ETAG" "$API_LIST_REPO"
+		jq -cn '{ok:true,cleared:true,has_github_token:false}'
+		return 0
+	fi
+	local tok=""
+	IFS= read -r tok || true
+	tok=$(printf '%s' "$tok" | tr -d '\r\n')
+	case "$tok" in
+		''|*[!A-Za-z0-9_.-]*)
+			jq -cn '{ok:false,error:"GitHub Token 格式无效"}'
+			return 1
+			;;
+	esac
+	[ "${#tok}" -le 256 ] || { jq -cn '{ok:false,error:"GitHub Token 长度超限"}'; return 1; }
+	local tdir="${OTA_TOKEN_FILE%/*}"
+	(umask 077; mkdir -p "$tdir" && chmod 0700 "$tdir" && printf '%s\n' "$tok" > "${OTA_TOKEN_FILE}.tmp.$$" && chmod 0600 "${OTA_TOKEN_FILE}.tmp.$$" && mv -f "${OTA_TOKEN_FILE}.tmp.$$" "$OTA_TOKEN_FILE") || {
+		jq -cn '{ok:false,error:"保存 GitHub Token 失败"}'
+		return 1
+	}
+	rm -f "$API_LIST_CACHE" "$API_LIST_ETAG" "$API_LIST_REPO"
+	jq -cn '{ok:true,has_github_token:true}'
+}
+
+ota_curl_k_escape() {
+	printf '%s' "$1" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+ota_parse_last_header() {
+	local hdr_file="$1" key_lc="$2"
+	[ -r "$hdr_file" ] || return 0
+	LC_ALL=C awk -v want="$key_lc" '
+		{ sub(/\r$/, "") }
+		/^HTTP\// { val = ""; next }
+		{
+			colon = index($0, ":")
+			if (colon > 1) {
+				k = tolower(substr($0, 1, colon - 1))
+				if (k == want) {
+					v = substr($0, colon + 1)
+					sub(/^[ \t]+/, "", v)
+					sub(/[ \t]+$/, "", v)
+					val = v
+				}
+			}
+		}
+		END { if (val != "") print val }
+	' "$hdr_file"
+}
+
+ota_api_curl_get() {
+	local url="$1" prev_etag="${2:-}" out_body="$3" out_hdr="$4"
+	local cfg_f="/tmp/.zwrt-ota-curl.$$" tok
+	tok=$(ota_github_token)
+	(
+		umask 077
+		: > "$cfg_f"
+		printf 'header = "Accept: application/vnd.github+json"\n' >> "$cfg_f"
+		printf 'header = "User-Agent: zwrt-ota/2.1"\n' >> "$cfg_f"
+		if [ -n "$tok" ]; then
+			printf 'header = "Authorization: Bearer %s"\n' "$(ota_curl_k_escape "$tok")" >> "$cfg_f"
+		fi
+		if [ -n "$prev_etag" ]; then
+			printf 'header = "If-None-Match: %s"\n' "$(ota_curl_k_escape "$prev_etag")" >> "$cfg_f"
+		fi
+	)
+	local code="000" rc=0
+	code=$(curl -sSL --connect-timeout 8 --max-time 30 -K "$cfg_f" -D "$out_hdr" -o "$out_body" -w '%{http_code}' "$url" 2>/dev/null) || rc=$?
+	rm -f "$cfg_f"
+	[ "$rc" -eq 0 ] || { printf '000'; return "$rc"; }
+	printf '%s' "$code"
+	return 0
+}
 
 fetch_api() (
 	local page=1 batch all='[]' count url r
 	r=$(repo)
 	valid_repo "$r" || return 1
+	local body_f="/tmp/.zwrt-ota-apibody.$$" hdr_f="/tmp/.zwrt-ota-apihdr.$$"
+	trap 'rm -f "${body_f:-}" "${hdr_f:-}"' EXIT
+
 	if [ -n "${1:-}" ]; then
 		valid_tag "$1" || return 1
 		url="https://api.github.com/repos/$r/releases/tags/$1"
-		batch=$(curl -fsSL --connect-timeout 8 --max-time 30 \
-			-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.0' "$url") || return 1
-		printf '%s' "$batch" | jq -ce 'if type == "object" and .tag_name then [.] else error("invalid release") end'
+		local code rem
+		code=$(ota_api_curl_get "$url" "" "$body_f" "$hdr_f") || return 1
+		rem=$(ota_parse_last_header "$hdr_f" "x-ratelimit-remaining")
+		if [ "$code" = "403" ] || [ "$code" = "429" ]; then
+			if [ "$rem" = "0" ] || [ "$code" = "429" ]; then
+				warn "GitHub API 速率受限（常见于 5G/运营商 CGNAT 共享出口），请在「高级通道设置」配置可选 GitHub PAT 后重试"
+			fi
+			return 1
+		fi
+		[ "$code" = "200" ] || return 1
+		jq -ce 'if type == "object" and .tag_name then [.] else error("invalid release") end' "$body_f"
 		return $?
 	fi
+
+	local cached_repo="" prev_etag="" first_etag=""
+	[ -r "$API_LIST_REPO" ] && cached_repo=$(tr -d '\r\n' < "$API_LIST_REPO" 2>/dev/null || true)
+	if [ "$cached_repo" = "$r" ] && [ -s "$API_LIST_CACHE" ] && [ -s "$API_LIST_ETAG" ]; then
+		prev_etag=$(tr -d '\r\n' < "$API_LIST_ETAG" 2>/dev/null || true)
+	fi
+
 	while :; do
 		url="https://api.github.com/repos/$r/releases?per_page=100&page=$page"
-		batch=$(curl -fsSL --connect-timeout 8 --max-time 30 \
-			-H 'Accept: application/vnd.github+json' -H 'User-Agent: zwrt-ota/1.0' "$url") || return 1
+		local use_etag="" code rem
+		[ "$page" -eq 1 ] && use_etag="$prev_etag"
+		code=$(ota_api_curl_get "$url" "$use_etag" "$body_f" "$hdr_f") || return 1
+		rem=$(ota_parse_last_header "$hdr_f" "x-ratelimit-remaining")
+		if [ "$page" -eq 1 ] && [ "$code" = "304" ] && [ -s "$API_LIST_CACHE" ]; then
+			cat "$API_LIST_CACHE"
+			return 0
+		fi
+		if [ "$code" = "403" ] || [ "$code" = "429" ]; then
+			if [ "$rem" = "0" ] || [ "$code" = "429" ]; then
+				warn "GitHub API 速率受限（常见于 5G/运营商 CGNAT 共享出口），请在「高级通道设置」配置可选 GitHub PAT 后重试"
+			fi
+			return 1
+		fi
+		[ "$code" = "200" ] || return 1
+		[ "$page" -eq 1 ] && first_etag=$(ota_parse_last_header "$hdr_f" "etag")
+		batch=$(cat "$body_f" 2>/dev/null || true)
 		count=$(printf '%s' "$batch" | jq -e 'if type == "array" then length else error("invalid releases") end') || return 1
 		all=$(printf '%s\n%s' "$all" "$batch" | jq -cs '.[0] + .[1]') || return 1
 		[ "$count" -eq 100 ] || break
 		page=$((page + 1))
 	done
+	printf '%s\n' "$all" > "${API_LIST_CACHE}.tmp.$$" && mv -f "${API_LIST_CACHE}.tmp.$$" "$API_LIST_CACHE" 2>/dev/null || true
+	if [ -n "$first_etag" ]; then
+		printf '%s\n' "$first_etag" > "${API_LIST_ETAG}.tmp.$$" && mv -f "${API_LIST_ETAG}.tmp.$$" "$API_LIST_ETAG" 2>/dev/null || true
+		printf '%s\n' "$r" > "${API_LIST_REPO}.tmp.$$" && mv -f "${API_LIST_REPO}.tmp.$$" "$API_LIST_REPO" 2>/dev/null || true
+	fi
 	printf '%s\n' "$all"
 )
+
+is_supported_asset_name() {
+	case "${1:-}" in
+		*sysupgrade*.bin|*sysupgrade*.itb|*sysupgrade*.tar|*sysupgrade*.img.gz|*combined-efi.img.gz|*combined.img.gz)
+			return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+asset_ext() {
+	case "${1:-}" in
+		*.img.gz) printf '.img.gz' ;;
+		*.itb)    printf '.itb' ;;
+		*.tar)    printf '.tar' ;;
+		*)        printf '.bin' ;;
+	esac
+}
+
+strip_img_ext() {
+	local bn="${1:-}"
+	case "$bn" in
+		*.img.gz) printf '%s' "${bn%.img.gz}" ;;
+		*.itb)    printf '%s' "${bn%.itb}" ;;
+		*.tar)    printf '%s' "${bn%.tar}" ;;
+		*.bin)    printf '%s' "${bn%.bin}" ;;
+		*)        printf '%s' "$bn" ;;
+	esac
+}
+
+find_local_image_for_tag() {
+	local want="$1" d ext
+	d=$(work_dir)
+	for ext in .bin .itb .tar .img.gz; do
+		if [ -f "$d/${want}${ext}" ] && [ -f "$d/${want}${ext}.json" ]; then
+			printf '%s\n' "$d/${want}${ext}"
+			return 0
+		fi
+	done
+	return 1
+}
 
 validate_metadata() {
 	valid_tag "$TAG" || die "版本标签无效或不属于当前机型前缀"
 	case "$NAME" in ''|*[!A-Za-z0-9._-]*) die "固件文件名无效" ;; esac
-	case "$NAME" in *sysupgrade*.bin) ;; *) die "不是 sysupgrade 固件" ;; esac
+	is_supported_asset_name "$NAME" || die "不是受支持的 OpenWrt sysupgrade/combined 固件格式"
 	case "$SIZE" in ''|*[!0-9]*) die "固件大小元数据无效" ;; esac
 	[ "$SIZE" -gt 0 ] || die "固件大小必须大于零"
 	case "$SHA" in ''|*[!a-fA-F0-9]*) die "Release 缺少有效 SHA-256，拒绝下载升级" ;; esac
@@ -894,7 +1201,7 @@ verify_sha256() {
 verified_local() (
 	local want="$1" line TAG NAME SIZE SHA IMG am
 	valid_tag "$want" || return 2
-	IMG="$(work_dir)/$want.bin"
+	IMG=$(find_local_image_for_tag "$want") || return 1
 	[ -f "$IMG" ] && [ -f "$IMG.json" ] || return 1
 	am=$(asset_match)
 	line=$(jq -er --arg repo "$(repo)" --arg prefix "$(tag_prefix)" --arg tag "$want" --arg am "$am" '
@@ -974,17 +1281,36 @@ background_operation() {
 # 输出：<tag>\t<文件名>\t<大小>\t<sha256>（空行表示无匹配）
 # 注意：OpenWrt 的 jq 是 --without-oniguruma 编译的，只用纯字符串函数。
 parse_tag() {
-	jq -r --arg p "$(tag_prefix)" --arg am "$(asset_match)" --arg want "${1:-}" '
+	local is_efi=false
+	[ -d "${ZWRT_OTA_EFI_DIR:-/sys/firmware/efi}" ] && is_efi=true
+	jq -r --arg p "$(tag_prefix)" --arg am "$(asset_match)" --arg want "${1:-}" --argjson is_efi "$is_efi" '
+		def is_fw_ext:
+			((.name | contains("sysupgrade")) and
+			 ((.name | endswith(".bin")) or (.name | endswith(".itb")) or (.name | endswith(".tar")) or (.name | endswith(".img.gz"))))
+			or (.name | endswith("combined-efi.img.gz"))
+			or (.name | endswith("combined.img.gz"));
 		def match_asset:
-			(.name | endswith(".bin")) and (.name | contains("sysupgrade"))
-			and ($am == "" or (.name | contains($am)));
+			is_fw_ext and ($am == "" or (.name | contains($am)));
+		def pick_asset:
+			[.assets[] | select(match_asset)] as $m
+			| if ($m | length) == 1 then $m[0]
+			  elif ($m | length) == 2 then
+			    ([$m[] | select(.name | endswith("combined-efi.img.gz"))]) as $efis
+			    | ([$m[] | select(.name | endswith("combined.img.gz"))]) as $bios
+			    | if ($efis | length) == 1 and ($bios | length) == 1
+			         and (($efis[0].name | rtrimstr("-efi.img.gz")) == ($bios[0].name | rtrimstr(".img.gz")))
+			      then (if $is_efi then $efis[0] else $bios[0] end)
+			      else null end
+			  else null end;
 		[ .[] | select(.draft == false and .prerelease != true)
 		  | select(.tag_name | startswith($p))
-		  | select([.assets[] | select(match_asset)] | length == 1) ] as $all
-		| (if $want == "" then ($all | sort_by([(.published_at // .created_at // ""), .id]) | last) else ($all | map(select(.tag_name == $want)) | first) end) as $r
+		  | . as $rel | (pick_asset) as $pa
+		  | select($pa != null)
+		  | { rel: $rel, asset: $pa } ] as $all
+		| (if $want == "" then ($all | sort_by([(.rel.published_at // .rel.created_at // ""), .rel.id]) | last)
+		   else ($all | map(select(.rel.tag_name == $want)) | first) end) as $r
 		| if $r == null then "" else
-			($r.assets | map(select(match_asset))[0]) as $a
-			| [ $r.tag_name, $a.name, ($a.size // 0 | tostring), (($a.digest // "") | ltrimstr("sha256:")) ] | @tsv
+			[ $r.rel.tag_name, $r.asset.name, ($r.asset.size // 0 | tostring), (($r.asset.digest // "") | ltrimstr("sha256:")) ] | @tsv
 		  end'
 }
 
@@ -1102,9 +1428,10 @@ cmd_download() {
 	SHA=$(printf '%s' "$line" | cut -f4)
 	validate_metadata
 
-	IMG="$(work_dir)/$TAG.bin"
+	EXT=$(asset_ext "$NAME")
+	IMG="$(work_dir)/${TAG}${EXT}"
 
-	printf '%s %s\n' "$TAG" "$SIZE" > "$DL_TAG_FILE"
+	printf '%s %s %s\n' "$TAG" "$SIZE" "${TAG}${EXT}" > "$DL_TAG_FILE"
 	rm -f "$DL_RESULT_FILE"
 
 	if [ -f "$IMG" ] && [ "${SIZE:-0}" -gt 0 ]; then
@@ -1222,7 +1549,7 @@ cmd_upgrade() {
 	if [ -n "${FORCE_IMG:-}" ]; then
 		IMG="$FORCE_IMG"
 		[ -f "$IMG" ] || die "镜像不存在：$IMG"
-		TAG=$(basename "$IMG" .bin)
+		TAG=$(strip_img_ext "$(basename "$IMG")")
 	else
 		IMG=""
 		if [ -n "$want" ]; then
@@ -1233,7 +1560,7 @@ cmd_upgrade() {
 		if [ -z "$IMG" ]; then
 			if [ -n "$want" ]; then IMG=$(cmd_download --tag "$want"); else IMG=$(cmd_download); fi || die "下载失败"
 		fi
-		TAG=$(basename "$IMG" .bin)
+		TAG=$(strip_img_ext "$(basename "$IMG")")
 	fi
 
 	if [ "$up_mode" = "wipe" ] && [ "$yes" != 1 ]; then
@@ -1320,7 +1647,8 @@ cmd_ui_status() {
 		set -- $(cat "$DL_TAG_FILE")
 		dl_tag="${1:-}"
 		dl_size="${2:-0}"
-		part="$(work_dir)/$dl_tag.bin.part"
+		dl_fname="${3:-${dl_tag}.bin}"
+		part="$(work_dir)/${dl_fname}.part"
 		[ -f "$part" ] && dl_bytes=$(wc -c < "$part" | tr -d ' ')
 	fi
 	[ -s "$DL_RESULT_FILE" ] && dl_result=$(cat "$DL_RESULT_FILE")
@@ -1329,14 +1657,14 @@ cmd_ui_status() {
 	d=$(work_dir)
 	am=$(asset_match)
 	if [ -d "$d" ]; then
-		for f in "$d"/*.bin.json; do
+		for f in "$d"/*.bin.json "$d"/*.itb.json "$d"/*.tar.json "$d"/*.img.gz.json; do
 			[ -f "$f" ] && [ -f "${f%.json}" ] || continue
-			t=$(basename "$f" .bin.json)
+			t=$(strip_img_ext "$(basename "${f%.json}")")
 			valid_tag "$t" || continue
 			jq -e --arg repo "$(repo)" --arg tag "$t" --arg p "$(tag_prefix)" --arg am "$am" \
 				'.repo == $repo and .tag == $tag and .prefix == $p and ($am == "" or (.asset | contains($am)))' \
 				"$f" >/dev/null 2>&1 || continue
-			imgs=$(printf '%s' "$imgs" | jq --arg tag "$t" '. + [$tag]')
+			imgs=$(printf '%s' "$imgs" | jq --arg tag "$t" 'if index($tag) then . else . + [$tag] end')
 		done
 	fi
 	cached=null
@@ -1362,8 +1690,9 @@ cmd_ui_status() {
 	[ -n "$ota_used" ] || ota_used=0
 	fast_m=""
 	[ -s "$HOT_FAST_MIRROR_FILE" ] && fast_m=$(tr -d '\r\n' < "$HOT_FAST_MIRROR_FILE" 2>/dev/null || true)
-	local has_store=false
+	local has_store=false has_tok=false
 	[ -f "${ZWRT_OTA_STORE_MENU:-/usr/share/luci/menu.d/luci-app-zwrt-store.json}" ] && has_store=true
+	[ -n "$(ota_github_token)" ] && has_tok=true
 	local op_tail="" op_st=""
 	op_st=$(printf '%s' "${op:-null}" | jq -r '.state // ""' 2>/dev/null)
 	if [ "$op_st" = "running" ] || [ "$op_st" = "flashing" ]; then
@@ -1384,7 +1713,7 @@ cmd_ui_status() {
 		--arg device_model "$(device_model)" --arg board_name "$(board_name)" --arg ota_model "$(ota_model)" \
 		--arg tmp_free "$tmp_free" --arg overlay_free "$overlay_free" --arg ota_used "$ota_used" \
 		--arg fast_mirror "$fast_m" --arg op_log_tail "$op_tail" \
-		--argjson has_store "$has_store" \
+		--argjson has_store "$has_store" --argjson has_github_token "$has_tok" \
 		--argjson cached "${cached:-null}" --argjson operation "${op:-null}" \
 		'{current:$current,pending:$pending,last_result:$last_result,downloading:$downloading,
 		  download_size:($download_size|tonumber),download_bytes:($download_bytes|tonumber),download_result:$download_result,
@@ -1394,7 +1723,7 @@ cmd_ui_status() {
 		  repo:$repo,tag_prefix:$tag_prefix,asset_match:$asset_match,
 		  device_model:$device_model,board_name:$board_name,ota_model:$ota_model,
 		  storage:{tmp_free_kb:($tmp_free|tonumber),overlay_free_kb:($overlay_free|tonumber),ota_used_kb:($ota_used|tonumber)},
-		  fast_mirror:$fast_mirror,op_log_tail:$op_log_tail,has_store:$has_store,
+		  fast_mirror:$fast_mirror,op_log_tail:$op_log_tail,has_store:$has_store,has_github_token:$has_github_token,
 		  cached:$cached,operation:$operation}'
 }
 
@@ -1524,13 +1853,17 @@ cmd_delete_image() {
 		return 1
 	fi
 	d=$(work_dir)
-	img="$d/$tag.bin"
-	meta="$d/$tag.bin.json"
-	if [ ! -f "$img" ] && [ ! -f "$meta" ]; then
+	local found=0 ext
+	for ext in .bin .itb .tar .img.gz; do
+		if [ -f "$d/${tag}${ext}" ] || [ -f "$d/${tag}${ext}.json" ]; then
+			rm -f "$d/${tag}${ext}" "$d/${tag}${ext}.json" "$d/${tag}${ext}.part"
+			found=1
+		fi
+	done
+	if [ "$found" -eq 0 ]; then
 		jq -n --arg error "本地目录中未找到该镜像：$tag" '{ok:false,error:$error}'
 		return 1
 	fi
-	rm -f "$img" "$meta" "$img.part"
 	ota_used=0
 	[ -d "$d" ] && ota_used=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
 	[ -n "$ota_used" ] || ota_used=0
@@ -1594,10 +1927,13 @@ cmd_status() {
 	d=$(work_dir)
 	if [ -d "$d" ]; then
 		log "本地镜像 :"
-		ls -1 "$d"/*.bin 2>/dev/null | while read -r f; do
+		local found_any=0
+		for f in "$d"/*.bin "$d"/*.itb "$d"/*.tar "$d"/*.img.gz; do
+			[ -f "$f" ] || continue
+			found_any=1
 			printf '    %s（%s）\n' "$(basename "$f")" "$(human_mb "$(wc -c < "$f" | tr -d ' ')")"
 		done
-		ls -1 "$d"/*.bin >/dev/null 2>&1 || printf '    （无）\n'
+		[ "$found_any" = "1" ] || printf '    （无）\n'
 	fi
 }
 
@@ -1781,6 +2117,8 @@ main() {
 		self-update)   cmd_self_update "$@" ;;
 		ui-status)     cmd_ui_status ;;
 		scan-plugins)  cmd_scan_plugins ;;
+		pkg-audit)     cmd_pkg_audit ;;
+		set-token)     cmd_set_token "$@" ;;
 		hot-list|hot-check|hot-apply|hot-apply-all|hot-rollback)
 			cmd_hot_passthrough "$cmd" "$@" ;;
 		delete-image)     cmd_delete_image "$@" ;;

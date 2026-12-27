@@ -8,6 +8,9 @@ const CONF_PKG = 'zwrt_ota';
 const POST_SCRIPT = '/etc/zwrt-ota-post.sh';
 const POST_LOG = '/etc/zwrt-ota-post.log';
 const CACHE_FILE = '/tmp/zwrt-ota-check.json';
+const API_LIST_CACHE = '/tmp/zwrt-ota-api-list.json';
+const API_LIST_ETAG = '/tmp/zwrt-ota-api-list.etag';
+const API_LIST_REPO = '/tmp/zwrt-ota-api-list.repo';
 const PLUGINS_CACHE_FILE = '/tmp/zwrt-ota-plugins-cache.json';
 const PLUGINS_CACHE_TTL = 120;
 const MAX_SCRIPT_BYTES = 32768;
@@ -53,6 +56,10 @@ function valid_repo(r) {
 
 function valid_channel_token(v) {
 	return type(v) == 'string' && (v == '' || (length(v) <= 96 && match(v, /^[A-Za-z0-9._-]+$/)));
+}
+
+function valid_github_token(v) {
+	return type(v) == 'string' && length(v) >= 1 && length(v) <= 256 && match(v, /^[A-Za-z0-9_.-]+$/);
 }
 
 function valid_snapshot_name(n) {
@@ -196,6 +203,16 @@ return {
 			}
 		},
 
+		pkg_audit: {
+			call: function() {
+				let r = run('pkg-audit');
+				let parsed = parse_json(r.output, null);
+				if (!parsed)
+					return { ok: false, error: trim(r.output) || '无法审计附加软件包列表', packages: [], user_packages: [], kmod_excluded: [] };
+				return parsed;
+			}
+		},
+
 		check: {
 			call: function() {
 				if (!enabled())
@@ -271,25 +288,42 @@ return {
 		},
 
 		set_source: {
-			args: { repo: '', tag_prefix: '', asset_match: '' },
+			args: { repo: '', tag_prefix: '', asset_match: '', github_token: '', clear_token: false },
 			call: function(req) {
 				if (!enabled())
 					return { error: 'OTA 页面操作已关闭' };
 				let repo = trim(req.args.repo ?? '');
 				let prefix = trim(req.args.tag_prefix ?? '');
 				let am = trim(req.args.asset_match ?? '');
+				let tok = trim(req.args.github_token ?? '');
+				let clear_tok = req.args.clear_token == true;
 				if (!valid_repo(repo))
 					return { error: '仓库格式无效，应为 owner/repo（留空恢复机型默认）' };
 				if (!valid_channel_token(prefix))
 					return { error: '版本标签前缀包含非法字符' };
 				if (!valid_channel_token(am))
 					return { error: '固件文件名匹配串包含非法字符' };
+				if (!clear_tok && length(tok) > 0 && !valid_github_token(tok))
+					return { error: 'GitHub Token 格式无效（仅允许字母、数字与 ._ -，1–256 位）' };
 				let c = cursor();
 				c.set(CONF_PKG, 'main', 'repo', repo);
 				c.set(CONF_PKG, 'main', 'tag_prefix', prefix);
 				c.set(CONF_PKG, 'main', 'asset_match', am);
 				c.commit(CONF_PKG);
+				if (clear_tok) {
+					run('set-token --clear');
+				} else if (length(tok) > 0) {
+					let p = popen(CLI + ' set-token >/dev/null 2>&1', 'w');
+					if (!p)
+						return { error: '无法保存 GitHub Token' };
+					p.write(tok + '\n');
+					if (p.close() != 0)
+						return { error: '保存 GitHub Token 失败' };
+				}
 				unlink(CACHE_FILE);
+				unlink(API_LIST_CACHE);
+				unlink(API_LIST_ETAG);
+				unlink(API_LIST_REPO);
 				return { ok: true, repo: repo, tag_prefix: prefix, asset_match: am };
 			}
 		},
